@@ -106,9 +106,6 @@ function movnUsdtPrice() {
       var s0 = r[2 * i].slice(2), word = function (n) { return Number(BigInt("0x" + s0.slice(64 * n, 64 * n + 64))); };
       return { pool: p, sqrt: word(0) / Math.pow(2, 96), L: Number(BigInt(r[2 * i + 1])), protoFee: word(2), lpFee: word(3) || p.fee };
     });
-    UNI_QUOTE.mu = bestQuote(cands.filter(function (c) { return c.L > 0; }).map(function (c) {
-      return { price: c.sqrt * c.sqrt, sellFee: uniSwapFee(c.lpFee, c.protoFee & 0xfff), buyFee: uniSwapFee(c.lpFee, c.protoFee >> 12) };
-    }));
     var best = movnPoolPick(cands);
     if (!best) throw new Error("빈 풀");
     var top = hourTopPool(cands, g);
@@ -140,18 +137,10 @@ function wbmbMovnPrice() {
   var list = poolsBetween(MOVN, WBMB);
   if (!list.length) return poolPrice(SLOT_WBMB_MOVN, 18, 8);
   return Promise.all([
-    svBatch(list.reduce(function (a, p) { return a.concat([SV_SLOT0 + p.id.slice(2), SV_LIQ + p.id.slice(2)]); }, [])),
+    svBatch(list.map(function (p) { return SV_SLOT0 + p.id.slice(2); })),
     loadUniGecko().catch(function () { return null; })
   ]).then(function (res) {
-    var r = res[0];
-    var cands = list.map(function (p, i) {
-      var s0 = r[2 * i].slice(2), word = function (n) { return Number(BigInt("0x" + s0.slice(64 * n, 64 * n + 64))); };
-      return { pool: p, sqrt: word(0) / Math.pow(2, 96), L: Number(BigInt(r[2 * i + 1])), protoFee: word(2), lpFee: word(3) || p.fee };
-    });
-    // MOVN is token0: the low 12 protocol-fee bits are MOVN in (WBMB buy), the next 12 WBMB in (WBMB sell).
-    UNI_QUOTE.wm = bestQuote(cands.filter(function (c) { return c.sqrt > 0 && c.L > 0; }).map(function (c) {
-      return { price: 1 / (c.sqrt * c.sqrt * 1e10), sellFee: uniSwapFee(c.lpFee, c.protoFee >> 12), buyFee: uniSwapFee(c.lpFee, c.protoFee & 0xfff) };
-    }));
+    var cands = list.map(function (p, i) { return { pool: p, sqrt: Number(BigInt(res[0][i].slice(0, 66))) / Math.pow(2, 96) }; });
     var top = hourTopPool(cands, res[1]) || cands.filter(function (c) { return c.pool.id === MARKET_POOLS.wm10.id && c.sqrt > 0; })[0];
     if (!top) return poolPrice(SLOT_WBMB_MOVN, 18, 8);
     WBMB_POOL = top.pool;
@@ -436,8 +425,22 @@ function load() {
 // LBank = BMB traded × that hour's close. Points are [time ms, price, volume].
 var CHART_DAYS = 7;
 var CHART = { uni: null, lbank: null, btc: null, at: 0, stale: false }, chartHover = false;
-// Current best 1-unit quotes per leg ({ sell, buy }), set by the pool price reads.
-var UNI_QUOTE = { wm: null, mu: null };
+// Uniswap rows of the price table: real 1-unit quotes in USDT ({ sell, buy }) over every listed route, split like the trade page,
+// price impact included. Each refresh is several RPC calls, so it runs every 30 seconds while the page is visible.
+var UNI_LIVE = { wbmb: null, movn: null }, UNI_LIVE_MS = 30000;
+function loadUniLive() {
+  if (!loaded || !Object.keys(UNI.routes).length) return;
+  function pair(token, raw) {
+    return Promise.all([uniSplit(token, USDT, raw, true), uniSplit(USDT, token, raw, false)]).then(function (r) {
+      return { sell: Number(r[0].quote) / 1e18, buy: Number(r[1].quote) / 1e18 };
+    }, function () { return null; });
+  }
+  Promise.all([pair(WBMB, BigInt("100000000")), pair(MOVN, BigInt("1000000000000000000"))]).then(function (r) {
+    if (r[0]) UNI_LIVE.wbmb = r[0];
+    if (r[1]) UNI_LIVE.movn = r[1];
+    renderMarketNow();
+  });
+}
 // Current BTC price (Binance ticker, every 10 seconds while visible), shown under the price table.
 var BTC_NOW = null;
 function loadBtcNow() {
@@ -564,7 +567,21 @@ function loadMarketChart() {
     renderMarketNow();
   });
 }
+// Note under the price table and chart, full width: how the table and the chart are computed.
+function renderMarketNote() {
+  var box = $("market-note");
+  if (box) box.innerHTML = helpHtml("market-note", "참고", "<ul><li>위 표는 지금 1개를 살 때·팔 때 가격(수수료 포함)입니다. USDT는 빗썸 최우선 호가에 거래 수수료" +
+      "(설정값, 기본 0.04%: 국내 최저 수수료 신청 기준, 미신청 0.25%)를, BMB는 LBank 최우선 호가에 거래 수수료(설정값, 기본 0.1%)를 반영한 값입니다. " +
+      "MOVN·WBMB는 거래 비교 화면과 같은 유니스왑 실제 견적(USDT 기준, 여러 경로로 나눠 거래, 1개만큼의 가격 밀림 포함, 가스비 제외)입니다. " +
+      "갱신 주기: 유니스왑 30초, 빗썸·LBank·BTC 10초.</li>" +
+      "<li>그래프의 유니스왑은 WBMB/MOVN 가격 × MOVN/USDT 가격입니다. 시간별 가격은 풀별 1시간 종가를 거래량으로 가중 평균한 값" +
+      "(WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%)입니다.</li>" +
+      "<li>LBank는 BMB/USDT 체결가, BTC는 바이낸스 BTC/USDT 체결가입니다.</li>" +
+      "<li>세로축은 로그 눈금이며, 양쪽 축의 눈금 간격은 같은 변동률입니다.</li>" +
+      "<li>거래대금(USDT 환산): 유니스왑은 WBMB/MOVN 두 풀의 MOVN 거래량 합 × MOVN 가격, LBank는 BMB 거래량 × 종가입니다. 막대는 두 곳을 쌓은 것입니다.</li></ul>");
+}
 function renderMarketChart() {
+  renderMarketNote();
   var box = $("market-chart");
   if (!CHART.at || chartHover) return;
   var now = Date.now(), x0 = now - CHART_DAYS * 86400000, x1 = now;
@@ -662,16 +679,7 @@ function renderMarketChart() {
   box.innerHTML = '<div class="tip" id="mc-tip"></div>' + svg + '<figcaption>' + (lb.length ? "" : "LBank 봉을 받지 못함 · ") +
     // Values filled from on-chain history come from the same trades, so no notice; warn only when both files are stale.
     (CHART.stale ? "유니스왑 최근 봉을 받지 못함 · " : "") +
-    'On-chain data powered by <a href="https://www.geckoterminal.com/" target="_blank" rel="noopener">GeckoTerminal</a></figcaption>' +
-    helpHtml("market-chart", "참고", "<ul><li>위 표는 지금 1개를 살 때·팔 때 가격(수수료 포함, 가격 밀림 제외)입니다. USDT는 빗썸 최우선 호가에 거래 수수료" +
-      "(설정값, 기본 0.04%: 국내 최저 수수료 신청 기준, 미신청 0.25%), MOVN은 유니스왑 MOVN/USDT 풀별 최선 견적입니다. " +
-      "WBMB는 유니스왑 WBMB→MOVN→USDT 경로의 풀별 최선 견적, BMB는 LBank 최우선 호가에 거래 수수료(설정값, 기본 0.1%)를 반영한 값입니다. " +
-      "원화 환산은 빗썸 USDT 최근 체결가 기준입니다.</li>" +
-      "<li>그래프의 유니스왑은 WBMB/MOVN 가격 × MOVN/USDT 가격입니다. 시간별 가격은 풀별 1시간 종가를 거래량으로 가중 평균한 값" +
-      "(WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%)입니다.</li>" +
-      "<li>LBank는 BMB/USDT 체결가, BTC는 바이낸스 BTC/USDT 체결가입니다.</li>" +
-      "<li>세로축은 로그 눈금이며, 양쪽 축의 눈금 간격은 같은 변동률입니다.</li>" +
-      "<li>거래대금(USDT 환산): 유니스왑은 WBMB/MOVN 두 풀의 MOVN 거래량 합 × MOVN 가격, LBank는 BMB 거래량 × 종가입니다. 막대는 두 곳을 쌓은 것입니다.</li></ul>");
+    'On-chain data powered by <a href="https://www.geckoterminal.com/" target="_blank" rel="noopener">GeckoTerminal</a></figcaption>';
   var hit = $("mc-hit"), cross = $("mc-cross"), tip = $("mc-tip"), svgEl = box.querySelector("svg");
   var dots = [["mc-dot-u", Y], ["mc-dot-l", Y], ["mc-dot-b", YB]].map(function (d) { return { el: $(d[0]), y: d[1] }; });
   function before(list, t) {
@@ -840,42 +848,38 @@ function tradeFeeRate(venue, def) {
   try { if (typeof routeTradeFee === "function") return routeTradeFee(venue); } catch (e) {}
   return def;
 }
-// Price table above the chart: what 1 unit costs to buy and pays to sell right now, fees included, no price impact.
-// USDT = Bithumb best ask × (1 + fee) / best bid × (1 − fee) in KRW; MOVN = best Uniswap MOVN/USDT pool quotes;
-// WBMB on Uniswap = best pool quotes via WBMB → MOVN → USDT, BMB on LBank = best ask/bid with its fee. Between those two rows the cheaper
-// buy and the higher sell are marked. Updated on pool price reads (10 s), LBank redraws (10 s) and Bithumb updates.
+// Price table above the chart: what 1 unit costs to buy and pays to sell right now, fees included.
+// USDT = Bithumb best ask × (1 + fee) / best bid × (1 − fee) in KRW; MOVN and WBMB = real 1-unit Uniswap quotes (UNI_LIVE, price
+// impact included); BMB on LBank = best ask/bid with its fee. Between the WBMB and BMB rows the cheaper buy and the higher sell are marked.
+// Refresh intervals (Uniswap 30 s, Bithumb and LBank websockets redrawn every 10 s) are listed in the chart's note, not per row.
 function renderMarketNow() {
-  var w = UNI_QUOTE.wm, m = UNI_QUOTE.mu, live = LBK.state === "live";
+  var w = UNI_LIVE.wbmb, m = UNI_LIVE.movn, live = LBK.state === "live";
   var lf = tradeFeeRate("lbank", 0.001), bf = tradeFeeRate("bithumb", 0.0004);
   var lbMissing = live ? "호가 기다리는 중" : LBK.state === "failed" ? "연결 안 됨" : "연결 중";
   var rows = [
-    { name: "USDT", src: '<a href="https://www.bithumb.com/react/trade/order/USDT-KRW" target="_blank" rel="noopener">빗썸</a> · 원', digits: 2, krw: false,
+    { name: "USDT", src: "빗썸 · 원", digits: 2,
       buy: has(D.usdtAsk) ? D.usdtAsk * (1 + bf) : null, sell: has(D.usdtBid) ? D.usdtBid * (1 - bf) : null, missing: "받는 중" },
-    { name: "MOVN", src: '<a href="https://app.uniswap.org/explore/pools/bnb/' + MOVN_POOL.id + '" target="_blank" rel="noopener">유니스왑</a> · USDT',
-      digits: 4, krw: true, buy: m ? m.buy : null, sell: m ? m.sell : null, missing: "받는 중" },
-    { name: "WBMB", cls: "uni", src: "유니스왑 · USDT", digits: 2, krw: true, bmb: true,
-      buy: w && m ? w.buy * m.buy : null, sell: w && m ? w.sell * m.sell : null, missing: "받는 중" },
-    { name: "BMB", cls: "lbank", src: "LBank · USDT", digits: 2, krw: true, bmb: true,
+    { name: "MOVN", src: "유니스왑", digits: 4,
+      buy: m ? m.buy : null, sell: m ? m.sell : null, missing: "견적 받는 중" },
+    { name: "WBMB", cls: "uni", src: "유니스왑", digits: 2, bmb: true,
+      buy: w ? w.buy : null, sell: w ? w.sell : null, missing: "견적 받는 중" },
+    { name: "BMB", cls: "lbank", src: "LBank", digits: 2, bmb: true,
       buy: live && LBK.ask ? LBK.ask * (1 + lf) : null, sell: live && LBK.bid ? LBK.bid * (1 - lf) : null, missing: lbMissing }
   ];
   var bmb = rows.filter(function (r) { return r.bmb; });
   var buys = bmb.map(function (r) { return r.buy; }).filter(has), sells = bmb.map(function (r) { return r.sell; }).filter(has);
   var bestBuy = buys.length > 1 ? Math.min.apply(null, buys) : null, bestSell = sells.length > 1 ? Math.max.apply(null, sells) : null;
-  var krw = has(D.usdtKrw) ? D.usdtKrw : null;
   function cell(r, v, best, missing) {
     if (!has(v)) return '<td><small>' + missing + "</small></td>";
-    return "<td" + (r.bmb && v === best ? ' class="best"' : "") + "><b>" + fmt(v, r.digits) + "</b>" +
-      (r.krw && krw ? "<small>₩" + fmt(v * krw, 0) + "</small>" : "") + "</td>";
+    return "<td" + (r.bmb && v === best ? ' class="best"' : "") + "><b>" + fmt(v, r.digits) + "</b></td>";
   }
   $("market-now").innerHTML = '<table class="now-table"><thead><tr><th>1개 · 수수료 포함</th><th>살 때</th><th>팔 때</th></tr></thead><tbody>' +
     rows.map(function (r) {
       return '<tr><th><i class="' + (r.cls || "none") + '"></i>' + r.name + " <small>" + r.src + "</small></th>" +
         cell(r, r.buy, bestBuy, r.missing) + cell(r, r.sell, bestSell, "") + "</tr>";
     }).join("") + "</tbody></table>" +
-    (has(BTC_NOW) ? '<span class="now-item"><i class="btc"></i>BTC <b>' + fmt(BTC_NOW, 0) + "</b> USDT" +
-      (krw ? "<small>(₩" + fmt(BTC_NOW * krw, 0) + ")</small>" : "") + '<small class="src">바이낸스 최근 체결가</small></span>' : "");
-  var at = new Date(Date.now() + 9 * 3600000);
-  $("market-at").textContent = [at.getUTCHours(), at.getUTCMinutes(), at.getUTCSeconds()].map(function (n) { return String(n).padStart(2, "0"); }).join(":");
+    (has(BTC_NOW) ? '<span class="now-item"><i class="btc"></i><span class="asset">BTC</span> <b>' + fmt(BTC_NOW, 0) + "</b> USDT" +
+      '<small class="src">바이낸스 최근 체결가</small></span>' : "");
 }
 var LBK = { state: "connecting", last: null, ask: null, asks: null, bids: null, depthAt: null, bid: null, ws: null, drawTimer: null, books: {} };
 
@@ -1060,7 +1064,9 @@ function commonStart() {
   load();
   everyVisible(load, 120000);
   everyVisible(pollPools, POOL_POLL_MS);
-  // Market price chart: once at start, candles every 10 minutes; the current price point follows renderMarketNow (deferred while hovering).
+  setTimeout(loadUniLive, 3000);
+  everyVisible(loadUniLive, UNI_LIVE_MS);
+  // Market price chart: once at start, then candles every 10 minutes.
   setTimeout(loadMarketChart, 1200);
   everyVisible(loadBtcNow, 10000);
   setInterval(function () { if (!document.hidden) loadMarketChart(); }, 10 * 60000);

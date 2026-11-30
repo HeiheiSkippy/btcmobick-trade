@@ -282,7 +282,16 @@
   .summary { --c-uni: #2a78d6; --c-lbank: #eb6834; --c-btc: #7d8590; }
   @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .summary { --c-uni: #3987e5; --c-lbank: #d95926; --c-btc: #9aa1ab; } }
   :root[data-theme="dark"] .summary { --c-uni: #3987e5; --c-lbank: #d95926; --c-btc: #9aa1ab; }
+  /* Wide screens: price table on the left, chart beside it; narrower screens keep them stacked. */
+  @media (min-width: 900px) {
+    .summary { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 28px; align-items: start; }
+    .summary > * { grid-column: 1 / -1; }
+    .summary > .market-now { grid-column: 1; }
+    .summary > .market-chart { grid-column: 2; }
+  }
   .market-chart { margin: 0; min-width: 0; position: relative; font-size: 11.5px; color: var(--muted); }
+  .market-note { font-size: 11.5px; color: var(--muted); }
+  .market-note details.help { margin-top: 4px; }
   /* Legend doubling as current price: line color mark + price (USDT) + small KRW */
   .market-now { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; margin: -2px 0 16px; font-size: 13px; color: var(--muted); }
   .market-now i { display: inline-block; width: 12px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: 4px; }
@@ -300,7 +309,8 @@
   .now-table tbody tr { border-top: 1px solid var(--line-soft); }
   .now-table td small { display: block; margin-left: 0; }
   .now-table td.best b { color: var(--good); }
-  .now-table tbody th small { display: block; margin-left: 18px; }
+  .now-table tbody th small { display: block; margin-left: 18px; font-weight: 400; }
+  .now-table tbody th, .market-now .asset { font-weight: 600; color: var(--ink); }
   @media (max-width: 480px) { .now-table th, .now-table td { padding-left: 12px; } }
   .market-now i.none { visibility: hidden; }
   .market-now small.src { display: block; margin-left: 18px; }
@@ -323,7 +333,7 @@
   }
   .market-chart .tip small { color: var(--muted); font-size: 11px; }
   .market-chart .tip b { font-family: var(--mono); font-weight: 600; }
-  .market-chart figcaption { margin-top: 2px; color: var(--faint); font-size: 11px; }
+  .market-chart figcaption { margin-top: 2px; color: var(--faint); font-size: 11px; text-align: right; }
   .summary-rates { flex-direction: row; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
   .rate-chip { display: flex; flex-direction: column; gap: 2px; padding: 8px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
   .rate-chip .num { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }

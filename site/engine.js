@@ -412,17 +412,4 @@ function movnPoolPick(cands) {
   });
   return best;
 }
-// Best fee-included price for a small trade across pools, ignoring price impact:
-// sell = highest price × (1 − sell fee), buy = lowest price ÷ (1 − buy fee).
-// pools: [{ price (quote per base), sellFee, buyFee (fractions) }]. Returns { sell, buy } or null.
-function bestQuote(pools) {
-  let sell = null, buy = null;
-  pools.forEach((p) => {
-    if (!(p.price > 0)) return;
-    const s = p.price * (1 - p.sellFee), b = p.price / (1 - p.buyFee);
-    if (sell === null || s > sell) sell = s;
-    if (buy === null || b < buy) buy = b;
-  });
-  return sell === null ? null : { sell: sell, buy: buy };
-}
 // route-engine-end
