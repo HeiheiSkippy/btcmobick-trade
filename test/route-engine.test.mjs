@@ -6,8 +6,8 @@ import { runInNewContext } from 'node:vm';
 const html = readFileSync(new URL('../site/engine.js', import.meta.url), 'utf8');
 const source = html.split('// route-engine-start')[1]?.split('// route-engine-end')[0];
 assert(source, '화면에 경로 계산 기능이 있어야 합니다');
-const { enumerateRoutes, buyFromBook, sellToBook, parseBithumbFees, parseBithumbStatus, uniPoolText, filterRouteExchanges, routeAssetsFor, routeUnit, routeDigits, routeStartNodes, routeGroupSteps, routeGroupLabel, uniBestSplit, uniEncodeAggregate3, uniDecodeAggregate3, uniReadWord, uniCall, uniNormalizeList, uniRouteHops, UNI_PERCENTS, bookRange, movnPoolPick, uniSwapFee } = runInNewContext(
-  `${source}\n({ enumerateRoutes, buyFromBook, sellToBook, parseBithumbFees, parseBithumbStatus, uniPoolText, filterRouteExchanges, routeAssetsFor, routeUnit, routeDigits, routeStartNodes, routeGroupSteps, routeGroupLabel, uniBestSplit, uniEncodeAggregate3, uniDecodeAggregate3, uniReadWord, uniCall, uniNormalizeList, uniRouteHops, UNI_PERCENTS, bookRange, movnPoolPick, uniSwapFee })`
+const { enumerateRoutes, buyFromBook, sellToBook, parseBithumbFees, parseBithumbStatus, uniPoolText, filterRouteExchanges, routeAssetsFor, routeUnit, routeDigits, routeStartNodes, routeGroupSteps, routeGroupLabel, uniBestSplit, uniEncodeAggregate3, uniDecodeAggregate3, uniReadWord, uniCall, uniNormalizeList, uniRouteHops, UNI_PERCENTS, bookRange, movnPoolPick, uniSwapFee, bestQuote } = runInNewContext(
+  `${source}\n({ enumerateRoutes, buyFromBook, sellToBook, parseBithumbFees, parseBithumbStatus, uniPoolText, filterRouteExchanges, routeAssetsFor, routeUnit, routeDigits, routeStartNodes, routeGroupSteps, routeGroupLabel, uniBestSplit, uniEncodeAggregate3, uniDecodeAggregate3, uniReadWord, uniCall, uniNormalizeList, uniRouteHops, UNI_PERCENTS, bookRange, movnPoolPick, uniSwapFee, bestQuote })`
 );
 
 test('목적지까지의 직행·우회·왕복 경로를 나열하고 무한 순환은 막는다', () => {
@@ -313,4 +313,15 @@ test('스왑 수수료는 풀 수수료에 프로토콜 몫을 더한 값이다'
   assert(Math.abs(uniSwapFee(29000, 1000) - 0.029971) < 1e-12);
   assert(Math.abs(uniSwapFee(500, 125) - 0.0006249375) < 1e-12);
   assert.equal(movnPoolPick([]), null);
+});
+
+test('1개 견적은 풀 수수료를 반영한 풀별 최선값이다', () => {
+  // 0.1% pool at 100, 2.9% pool at 102: the 2.9% pool sells at 99.042 < 99.9, buys at 105.05 > 100.1, so it is never used.
+  const q = bestQuote([{ price: 100, sellFee: 0.001, buyFee: 0.001 }, { price: 102, sellFee: 0.029, buyFee: 0.029 }]);
+  assert.ok(Math.abs(q.sell - 99.9) < 1e-9);
+  assert.ok(Math.abs(q.buy - 100 / 0.999) < 1e-9);
+  // 2.9% pool far above (106): it gives the better sell.
+  const q2 = bestQuote([{ price: 100, sellFee: 0.001, buyFee: 0.001 }, { price: 106, sellFee: 0.029, buyFee: 0.029 }]);
+  assert.ok(Math.abs(q2.sell - 106 * 0.971) < 1e-9);
+  assert.equal(bestQuote([]), null);
 });
