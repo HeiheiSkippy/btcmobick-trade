@@ -573,7 +573,7 @@ function renderMarketNote() {
   if (box) box.innerHTML = helpHtml("market-note", "참고", "<ul><li>위 표는 지금 1개를 살 때·팔 때 가격(수수료 포함)입니다. USDT는 빗썸 최우선 호가에 거래 수수료" +
       "(설정값, 기본 0.04%: 국내 최저 수수료 신청 기준, 미신청 0.25%)를, BMB는 LBank 최우선 호가에 거래 수수료(설정값, 기본 0.1%)를 반영한 값입니다. " +
       "MOVN·WBMB는 거래 비교 화면과 같은 유니스왑 실제 견적(USDT 기준, 여러 경로로 나눠 거래, 1개만큼의 가격 밀림 포함, 가스비 제외)입니다. " +
-      "갱신 주기: 유니스왑 30초, 빗썸·LBank·BTC 10초.</li>" +
+      "원화 환산은 빗썸 USDT 최근 체결가 기준입니다. 갱신 주기: 유니스왑 30초, 빗썸·LBank·BTC 10초.</li>" +
       "<li>그래프의 유니스왑은 WBMB/MOVN 가격 × MOVN/USDT 가격입니다. 시간별 가격은 풀별 1시간 종가를 거래량으로 가중 평균한 값" +
       "(WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%)입니다.</li>" +
       "<li>LBank는 BMB/USDT 체결가, BTC는 바이낸스 BTC/USDT 체결가입니다.</li>" +
@@ -852,6 +852,7 @@ function tradeFeeRate(venue, def) {
 // USDT = Bithumb best ask × (1 + fee) / best bid × (1 − fee) in KRW; MOVN and WBMB = real 1-unit Uniswap quotes (UNI_LIVE, price
 // impact included); BMB on LBank = best ask/bid with its fee. Between the WBMB and BMB rows the cheaper buy and the higher sell are marked.
 // Refresh intervals (Uniswap 30 s, Bithumb and LBank websockets redrawn every 10 s) are listed in the chart's note, not per row.
+// WBMB, BMB and BTC also show KRW, converted at Bithumb's last USDT trade.
 function renderMarketNow() {
   var w = UNI_LIVE.wbmb, m = UNI_LIVE.movn, live = LBK.state === "live";
   var lf = tradeFeeRate("lbank", 0.001), bf = tradeFeeRate("bithumb", 0.0004);
@@ -869,16 +870,17 @@ function renderMarketNow() {
   var bmb = rows.filter(function (r) { return r.bmb; });
   var buys = bmb.map(function (r) { return r.buy; }).filter(has), sells = bmb.map(function (r) { return r.sell; }).filter(has);
   var bestBuy = buys.length > 1 ? Math.min.apply(null, buys) : null, bestSell = sells.length > 1 ? Math.max.apply(null, sells) : null;
+  function krw(v) { return has(D.usdtKrw) ? "<small>₩" + fmt(v * D.usdtKrw, 0) + "</small>" : ""; }
   function cell(r, v, best, missing) {
     if (!has(v)) return '<td><small>' + missing + "</small></td>";
-    return "<td" + (r.bmb && v === best ? ' class="best"' : "") + "><b>" + fmt(v, r.digits) + "</b></td>";
+    return "<td" + (r.bmb && v === best ? ' class="best"' : "") + "><b>" + fmt(v, r.digits) + "</b>" + (r.bmb ? krw(v) : "") + "</td>";
   }
   $("market-now").innerHTML = '<table class="now-table"><thead><tr><th>1개 · 수수료 포함</th><th>살 때</th><th>팔 때</th></tr></thead><tbody>' +
     rows.map(function (r) {
       return '<tr><th><i class="' + (r.cls || "none") + '"></i>' + r.name + " <small>" + r.src + "</small></th>" +
         cell(r, r.buy, bestBuy, r.missing) + cell(r, r.sell, bestSell, "") + "</tr>";
     }).join("") + "</tbody></table>" +
-    (has(BTC_NOW) ? '<span class="now-item"><i class="btc"></i><span class="asset">BTC</span> <b>' + fmt(BTC_NOW, 0) + "</b> USDT" +
+    (has(BTC_NOW) ? '<span class="now-item"><i class="btc"></i><span class="asset">BTC</span> <span class="now-val"><b>' + fmt(BTC_NOW, 0) + "</b> USDT" + krw(BTC_NOW) + "</span>" +
       '<small class="src">바이낸스 최근 체결가</small></span>' : "");
 }
 var LBK = { state: "connecting", last: null, ask: null, asks: null, bids: null, depthAt: null, bid: null, ws: null, drawTimer: null, books: {} };

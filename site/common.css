@@ -314,7 +314,8 @@
   @media (max-width: 480px) { .now-table th, .now-table td { padding-left: 12px; } }
   .market-now i.none { visibility: hidden; }
   .market-now small.src { display: block; margin-left: 18px; }
-  .market-now .now-item b { margin-left: 6px; }
+  .market-now .now-val { display: inline-table; margin-left: 6px; }
+  .market-now .now-val small { display: block; margin-left: 0; }
   .market-chart svg { display: block; width: 100%; height: auto; overflow: visible; touch-action: pan-y; }
   .market-chart svg text { fill: var(--faint); font-family: var(--mono); font-size: 10.5px; }
   .market-chart .grid { stroke: var(--line-soft); stroke-width: 1; }
