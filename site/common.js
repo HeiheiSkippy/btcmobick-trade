@@ -424,7 +424,7 @@ function load() {
 // Bars are hourly volume in USDT. Uniswap = volume of both WBMB/MOVN pools (in MOVN) × MOVN/USDT price at that hour;
 // LBank = BMB traded × that hour's close. Points are [time ms, price, volume].
 var CHART_DAYS = 7;
-var CHART = { uni: null, lbank: null, btc: null, at: 0, stale: false }, chartHover = false;
+var CHART = { uni: null, lbank: null, btc: null, eth: null, at: 0, stale: false }, chartHover = false;
 // Uniswap rows of the price table: real 1-unit quotes in USDT ({ sell, buy }) over every listed route, split like the trade page,
 // price impact included. Each refresh is several RPC calls, so it runs every 30 seconds while the page is visible.
 var UNI_LIVE = { wbmb: null, movn: null }, UNI_LIVE_MS = 30000;
@@ -441,13 +441,24 @@ function loadUniLive() {
     renderMarketNow();
   });
 }
-// Current BTC price (Binance ticker, every 10 seconds while visible), shown under the price table.
-var BTC_NOW = null;
+// Current BTC and ETH prices (one Binance ticker request, every 10 seconds while visible), shown under the price table.
+var BTC_NOW = null, ETH_NOW = null;
 function loadBtcNow() {
-  fetch("https://data-api.binance.vision/api/v3/ticker/price?symbol=BTCUSDT", { cache: "no-store" }).then(json).then(function (j) {
-    var v = Number(j && j.price);
-    if (v > 0) { BTC_NOW = v; renderMarketNow(); }
+  fetch("https://data-api.binance.vision/api/v3/ticker/price?symbols=%5B%22BTCUSDT%22%2C%22ETHUSDT%22%5D", { cache: "no-store" }).then(json).then(function (j) {
+    (Array.isArray(j) ? j : []).forEach(function (x) {
+      var v = Number(x && x.price);
+      if (!(v > 0)) return;
+      if (x.symbol === "BTCUSDT") BTC_NOW = v; else if (x.symbol === "ETHUSDT") ETH_NOW = v;
+    });
+    renderMarketNow();
   }, function () {});
+}
+function binanceHours(symbol) {
+  return fetch("https://data-api.binance.vision/api/v3/klines?symbol=" + symbol + "&interval=1h&limit=" + (CHART_DAYS * 24 + 1), { cache: "no-store" })
+    .then(json).then(function (k) {
+      return (Array.isArray(k) ? k : []).map(function (c) { return [Number(c[0]), Number(c[4])]; })
+        .filter(function (c) { return isFinite(c[0]) && c[1] > 0; });
+    }, function () { return null; });
 }
 
 // ── Uniswap hourly candles, large trades and 24h volume, from two files written by the collector ──
@@ -535,11 +546,8 @@ function loadMarketChart() {
       return (j.candles || []).map(function (c) { return [c[0] * 1000, Number(c[1]), c[2] >= 0 ? Number(c[2]) * Number(c[1]) : null]; })
         .filter(function (c) { return c[1] > 0; });
     }, function () { return null; }),
-    fetch("https://data-api.binance.vision/api/v3/klines?symbol=BTCUSDT&interval=1h&limit=" + (CHART_DAYS * 24 + 1), { cache: "no-store" })
-      .then(json).then(function (k) {
-        return (Array.isArray(k) ? k : []).map(function (c) { return [Number(c[0]), Number(c[4])]; })
-          .filter(function (c) { return isFinite(c[0]) && c[1] > 0; });
-      }, function () { return null; })
+    binanceHours("BTCUSDT"),
+    binanceHours("ETHUSDT")
   ]).then(function (r) {
     // Base series is the saved GeckoTerminal candles, else the last GeckoTerminal candles remembered in this browser.
     // From the base's last (possibly incomplete) candle onward, on-chain history replaces and extends it when available.
@@ -561,8 +569,10 @@ function loadMarketChart() {
     // If neither file has been refreshed for over an hour, warn that recent candles may be missing.
     var stale = !(UNI_GECKO && freshAt(UNI_GECKO.hoursAt, 60)) && !(UNI_HIST && freshAt(UNI_HIST.at, 60));
     var btc = r[3] && r[3].length ? r[3] : CHART.btc;
+    var eth = r[4] && r[4].length ? r[4] : CHART.eth;
     if (!has(BTC_NOW) && btc && btc.length) BTC_NOW = btc[btc.length - 1][1];
-    CHART = { uni: uni, lbank: r[2], btc: btc, at: Date.now(), stale: stale };
+    if (!has(ETH_NOW) && eth && eth.length) ETH_NOW = eth[eth.length - 1][1];
+    CHART = { uni: uni, lbank: r[2], btc: btc, eth: eth, at: Date.now(), stale: stale };
     renderMarketChart();
     renderMarketNow();
   });
@@ -573,10 +583,10 @@ function renderMarketNote() {
   if (box) box.innerHTML = helpHtml("market-note", "참고", "<ul><li>위 표는 지금 1개를 살 때·팔 때 가격(수수료 포함)입니다. USDT는 빗썸 최우선 호가에 거래 수수료" +
       "(설정값, 기본 0.04%: 국내 최저 수수료 신청 기준, 미신청 0.25%)를, BMB는 LBank 최우선 호가에 거래 수수료(설정값, 기본 0.1%)를 반영한 값입니다. " +
       "MOVN·WBMB는 거래 비교 화면과 같은 유니스왑 실제 견적(USDT 기준, 여러 경로로 나눠 거래, 1개만큼의 가격 밀림 포함, 가스비 제외)입니다. " +
-      "원화 환산은 빗썸 USDT 최근 체결가 기준입니다. 갱신 주기: 유니스왑 30초, 빗썸·LBank·BTC 10초.</li>" +
+      "원화 환산은 빗썸 USDT 최근 체결가 기준입니다. 갱신 주기: 유니스왑 30초, 빗썸·LBank·BTC·ETH 10초.</li>" +
       "<li>그래프의 유니스왑은 WBMB/MOVN 가격 × MOVN/USDT 가격입니다. 시간별 가격은 풀별 1시간 종가를 거래량으로 가중 평균한 값" +
       "(WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%)입니다.</li>" +
-      "<li>LBank는 BMB/USDT 체결가, BTC는 바이낸스 BTC/USDT 체결가입니다.</li>" +
+      "<li>LBank는 BMB/USDT 체결가, BTC·ETH는 바이낸스 BTC/USDT·ETH/USDT 체결가입니다. BTC·ETH 선은 첫 시각을 BMB 선 높이에 맞춘 것이며, 왼쪽 축 숫자는 위가 BTC, 아래가 ETH 가격입니다.</li>" +
       "<li>세로축은 로그 눈금이며, 양쪽 축의 눈금 간격은 같은 변동률입니다.</li>" +
       "<li>거래대금(USDT 환산): 유니스왑은 WBMB/MOVN 두 풀의 MOVN 거래량 합 × MOVN 가격, LBank는 BMB 거래량 × 종가입니다. 막대는 두 곳을 쌓은 것입니다.</li></ul>");
 }
@@ -586,23 +596,26 @@ function renderMarketChart() {
   if (!CHART.at || chartHover) return;
   var now = Date.now(), x0 = now - CHART_DAYS * 86400000, x1 = now;
   function recent(list) { return (list || []).filter(function (p) { return p[0] >= x0; }); }
-  var uni = recent(CHART.uni), lb = recent(CHART.lbank), btc = recent(CHART.btc);
+  var uni = recent(CHART.uni), lb = recent(CHART.lbank), btc = recent(CHART.btc), eth = recent(CHART.eth);
   if (!uni.length && !lb.length) { box.innerHTML = '<p class="loading">그래프 자료를 받지 못했습니다.</p>'; return; }
   // Price on top (T..PB), volume bars below (VT..VB), dates at the bottom.
   // Narrow screens have no axis numbers; a scrub track at TK between the two charts picks the hour so the finger covers neither.
   var W = Math.max(260, Math.round(box.clientWidth || 320)), narrow = W < 480;
   // BMB price numbers sit on the right axis, BTC on the left. The left margin also holds the volume axis numbers.
-  var L = narrow ? 8 : btc.length > 1 ? 50 : 44, R = narrow ? 8 : 44, T = 28, PB = 150, TK = 186;
+  var L = narrow ? 8 : btc.length > 1 || eth.length > 1 ? 50 : 44, R = narrow ? 8 : 44, T = 28, PB = 150, TK = 186;
   var VT = narrow ? 236 : 206, VB = VT + 46, H = VB + 46;
-  // Log scale shared by both axes, so equal heights mean equal % moves. BTC is shifted to start at the BMB line's height.
-  var hasBtc = btc.length > 1, ref = Math.log((uni[0] || lb[0])[1]), off = hasBtc ? ref - Math.log(btc[0][1]) : 0;
+  // Log scale shared by both axes, so equal heights mean equal % moves. BTC and ETH are shifted to start at the BMB line's height.
+  var hasBtc = btc.length > 1, hasEth = eth.length > 1, ref = Math.log((uni[0] || lb[0])[1]);
+  var off = hasBtc ? ref - Math.log(btc[0][1]) : 0, offE = hasEth ? ref - Math.log(eth[0][1]) : 0;
   var logs = uni.concat(lb).map(function (p) { return Math.log(p[1]); })
-    .concat(hasBtc ? btc.map(function (p) { return Math.log(p[1]) + off; }) : []);
+    .concat(hasBtc ? btc.map(function (p) { return Math.log(p[1]) + off; }) : [])
+    .concat(hasEth ? eth.map(function (p) { return Math.log(p[1]) + offE; }) : []);
   var lo = Math.min.apply(null, logs), hi = Math.max.apply(null, logs), pad = Math.max((hi - lo) * 0.06, 0.004);
   lo -= pad; hi += pad;
   var X = function (t) { return L + (t - x0) / (x1 - x0) * (W - L - R); };
   var Y = function (v) { return T + (hi - Math.log(v)) / (hi - lo) * (PB - T); };
   var YB = function (v) { return T + (hi - Math.log(v) - off) / (hi - lo) * (PB - T); };
+  var YE = function (v) { return T + (hi - Math.log(v) - offE) / (hi - lo) * (PB - T); };
   var stepPct = [1, 2, 5, 10, 20, 50].filter(function (s) { return (hi - lo) / Math.log(1 + s / 100) <= 6; })[0] || 100;
   var step = Math.log(1 + stepPct / 100);
   // Hourly volume: merge both venues keyed by candle start hour.
@@ -624,7 +637,7 @@ function renderMarketChart() {
     return ["7일 합계",
       "(" + (bigLb ? "LBank " + fmt(volLb, 0) + " · 유니스왑 " + fmt(volUni, 0) : "유니스왑 " + fmt(volUni, 0) + " · LBank " + fmt(volLb, 0)) + " USDT)"];
   }
-  var svg = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="유니스왑과 LBank의 BMB 시장가, BTC 가격, 시간별 거래대금, USDT, 최근 7일">';
+  var svg = '<svg viewBox="0 0 ' + W + " " + H + '" role="img" aria-label="유니스왑과 LBank의 BMB 시장가, BTC·ETH 가격, 시간별 거래대금, USDT, 최근 7일">';
   if (volMax > 0) {
     var bw = Math.max(0.6, (W - L - R) / (CHART_DAYS * 24) - 0.4), VY = function (v) { return (VB - VT) * v / volMax; };
     svg += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + VB + '" y2="' + VB + '"/>' +
@@ -644,9 +657,13 @@ function renderMarketChart() {
     var v = Math.exp(ref + k * step), y = Y(v), yv = y.toFixed(1);
     svg += '<line class="grid" x1="' + L + '" x2="' + (W - R) + '" y1="' + yv + '" y2="' + yv + '"/>' +
       '<text x="' + (W - R + 4) + '" y="' + (y + 3.5).toFixed(1) + '">' + v.toFixed(1) + "</text>";
-    if (hasBtc) svg += '<text class="btc" x="' + (L - 4) + '" y="' + (y + 3.5).toFixed(1) + '" text-anchor="end">' + fmt(v * Math.exp(-off), 0) + "</text>";
+    // With both BTC and ETH, the left axis shows two numbers per grid line: BTC just above, ETH just below.
+    var two = hasBtc && hasEth;
+    if (hasBtc) svg += '<text class="btc" x="' + (L - 4) + '" y="' + (y + (two ? -1 : 3.5)).toFixed(1) + '" text-anchor="end">' + fmt(v * Math.exp(-off), 0) + "</text>";
+    if (hasEth) svg += '<text class="eth" x="' + (L - 4) + '" y="' + (y + (two ? 9 : 3.5)).toFixed(1) + '" text-anchor="end">' + fmt(v * Math.exp(-offE), 0) + "</text>";
   }
-  if (hasBtc) svg += '<text class="ax-title btc" x="4" y="' + (T - 12) + '">↑ BTC</text>';
+  if (hasBtc || hasEth) svg += '<text class="ax-title" x="4" y="' + (T - 12) + '">↑ ' + (hasBtc ? '<tspan class="btc">BTC</tspan>' : "") +
+    (hasBtc && hasEth ? " · " : "") + (hasEth ? '<tspan class="eth">ETH</tspan>' : "") + "</text>";
   svg += '<text class="ax-title" x="' + (W - 4) + '" y="' + (T - 12) + '" text-anchor="end">BMB ↑</text>' +
     '<text class="ax-title" x="' + (W - R) + '" y="' + (PB + 16) + '" text-anchor="end">USDT' + (narrow ? "" : " · 눈금 간격 " + stepPct + "%") + " · 1시간 종가</text>";
   if (volMax > 0) svg += '<text class="ax-title" x="' + (W - R) + '" y="' + (H - 18) + '" text-anchor="end">1시간 거래대금 · ' + volCompare()[0] + '</text>' +
@@ -665,13 +682,15 @@ function renderMarketChart() {
   }
   if (btc.length > 1) svg += '<polyline fill="none" stroke="var(--c-btc)" stroke-width="1.5" stroke-dasharray="4 3" stroke-linejoin="round" points="' +
     btc.map(function (p) { return X(p[0]).toFixed(1) + "," + YB(p[1]).toFixed(1); }).join(" ") + '"/>';
+  if (hasEth) svg += '<polyline fill="none" stroke="var(--c-eth)" stroke-width="1.5" stroke-dasharray="1.5 2.5" stroke-linejoin="round" points="' +
+    eth.map(function (p) { return X(p[0]).toFixed(1) + "," + YE(p[1]).toFixed(1); }).join(" ") + '"/>';
   svg += line(lb, "var(--c-lbank)") + line(uni, "var(--c-uni)");
   svg += '<line id="mc-cross" x1="0" x2="0" y1="' + T + '" y2="' + VB + '" stroke="var(--faint)" stroke-dasharray="3 3" visibility="hidden"/>' +
     (narrow ? '<line id="mc-hl-l" class="mc-hl" x1="' + L + '" x2="' + (W - R) + '" stroke="var(--c-lbank)" visibility="hidden"/>' +
       '<line id="mc-hl-u" class="mc-hl" x1="' + L + '" x2="' + (W - R) + '" stroke="var(--c-uni)" visibility="hidden"/>' +
       '<line class="mc-track" x1="' + L + '" x2="' + (W - R) + '" y1="' + TK + '" y2="' + TK + '"/>' +
       '<g class="mc-knob"><rect id="mc-knob-r" y="' + (TK - 11) + '" height="22" rx="11"/><text id="mc-knob-t" y="' + (TK + 4) + '" text-anchor="middle"></text></g>' : "") +
-    '<circle id="mc-dot-b" r="3" fill="var(--c-btc)" visibility="hidden"/><circle id="mc-dot-l" r="3.5" fill="var(--c-lbank)" visibility="hidden"/>' +
+    '<circle id="mc-dot-b" r="3" fill="var(--c-btc)" visibility="hidden"/><circle id="mc-dot-e" r="3" fill="var(--c-eth)" visibility="hidden"/><circle id="mc-dot-l" r="3.5" fill="var(--c-lbank)" visibility="hidden"/>' +
     '<circle id="mc-dot-u" r="3.5" fill="var(--c-uni)" visibility="hidden"/>' +
     (narrow ? '<rect id="mc-hit" x="0" y="' + (TK - 22) + '" width="' + W + '" height="44" fill="transparent"/></svg>'
       : '<rect id="mc-hit" x="' + L + '" y="0" width="' + (W - L - R) + '" height="' + H + '" fill="transparent"/></svg>');
@@ -681,7 +700,7 @@ function renderMarketChart() {
     (CHART.stale ? "유니스왑 최근 봉을 받지 못함 · " : "") +
     'On-chain data powered by <a href="https://www.geckoterminal.com/" target="_blank" rel="noopener">GeckoTerminal</a></figcaption>';
   var hit = $("mc-hit"), cross = $("mc-cross"), tip = $("mc-tip"), svgEl = box.querySelector("svg");
-  var dots = [["mc-dot-u", Y], ["mc-dot-l", Y], ["mc-dot-b", YB]].map(function (d) { return { el: $(d[0]), y: d[1] }; });
+  var dots = [["mc-dot-u", Y], ["mc-dot-l", Y], ["mc-dot-b", YB], ["mc-dot-e", YE]].map(function (d) { return { el: $(d[0]), y: d[1] }; });
   function before(list, t) {
     var best = null;
     list.forEach(function (p) { if (p[0] <= t && (!best || p[0] > best[0])) best = p; });
@@ -692,11 +711,11 @@ function renderMarketChart() {
     var rect = svgEl.getBoundingClientRect(), px = (e.clientX - rect.left) / rect.width * W;
     var t = x0 + (Math.min(Math.max(px, L), W - R) - L) / (W - L - R) * (x1 - x0);
     t = Math.floor(t / 3600000) * 3600000;
-    var u = before(uni, t), l = before(lb, t), b = before(btc, t), dt = new Date(t + 9 * 3600000);
+    var u = before(uni, t), l = before(lb, t), b = before(btc, t), e = before(eth, t), dt = new Date(t + 9 * 3600000);
     cross.setAttribute("x1", X(t)); cross.setAttribute("x2", X(t)); cross.setAttribute("visibility", "visible");
-    [u, l, b].forEach(function (p, i) {
+    [u, l, b, e].forEach(function (p, i) {
       var d = dots[i].el;
-      if (!p || (i === 2 && btc.length < 2)) { d.setAttribute("visibility", "hidden"); return; }
+      if (!p || (i === 2 && !hasBtc) || (i === 3 && !hasEth)) { d.setAttribute("visibility", "hidden"); return; }
       d.setAttribute("cx", X(t).toFixed(1)); d.setAttribute("cy", dots[i].y(p[1]).toFixed(1)); d.setAttribute("visibility", "visible");
     });
     if (narrow) {
@@ -712,6 +731,7 @@ function renderMarketChart() {
       u ? "유니스왑 <b>" + u[1].toFixed(2) + "</b>" : "",
       l ? "LBank <b>" + l[1].toFixed(2) + "</b>" + (u ? " <small>(" + pct(l[1] / u[1] - 1) + ")</small>" : "") : "",
       b ? "BTC <b>" + fmt(b[1], 0) + "</b>" : "",
+      e ? "ETH <b>" + fmt(e[1], 2) + "</b>" : "",
       v && (v.u > 0 || v.l > 0) ? "거래대금 유니스왑 <b>" + fmt(v.u, 0) + "</b> · LBank <b>" + fmt(v.l, 0) + "</b> USDT" : ""]
       .filter(Boolean).map(function (x) { return "<span>" + x + "</span>"; }).join("");
     tip.style.visibility = "visible";
@@ -852,7 +872,7 @@ function tradeFeeRate(venue, def) {
 // USDT = Bithumb best ask × (1 + fee) / best bid × (1 − fee) in KRW; MOVN and WBMB = real 1-unit Uniswap quotes (UNI_LIVE, price
 // impact included); BMB on LBank = best ask/bid with its fee. Between the WBMB and BMB rows the cheaper buy and the higher sell are marked.
 // Refresh intervals (Uniswap 30 s, Bithumb and LBank websockets redrawn every 10 s) are listed in the chart's note, not per row.
-// WBMB, BMB and BTC also show KRW, converted at Bithumb's last USDT trade.
+// WBMB, BMB, BTC and ETH also show KRW, converted at Bithumb's last USDT trade.
 function renderMarketNow() {
   var w = UNI_LIVE.wbmb, m = UNI_LIVE.movn, live = LBK.state === "live";
   var lf = tradeFeeRate("lbank", 0.001), bf = tradeFeeRate("bithumb", 0.0004);
@@ -880,8 +900,10 @@ function renderMarketNow() {
       return '<tr><th><i class="' + (r.cls || "none") + '"></i>' + r.name + " <small>" + r.src + "</small></th>" +
         cell(r, r.buy, bestBuy, r.missing) + cell(r, r.sell, bestSell, "") + "</tr>";
     }).join("") + "</tbody></table>" +
-    (has(BTC_NOW) ? '<span class="now-item"><i class="btc"></i><span class="asset">BTC</span> <span class="now-val"><b>' + fmt(BTC_NOW, 0) + "</b> USDT" + krw(BTC_NOW) + "</span>" +
-      '<small class="src">바이낸스 최근 체결가</small></span>' : "");
+    [["btc", "BTC", BTC_NOW, 0], ["eth", "ETH", ETH_NOW, 2]].map(function (c) {
+      return has(c[2]) ? '<span class="now-item"><i class="' + c[0] + '"></i><span class="asset">' + c[1] + '</span> <span class="now-val"><b>' + fmt(c[2], c[3]) +
+        "</b> USDT" + krw(c[2]) + "</span>" + '<small class="src">바이낸스 최근 체결가</small></span>' : "";
+    }).join("");
 }
 var LBK = { state: "connecting", last: null, ask: null, asks: null, bids: null, depthAt: null, bid: null, ws: null, drawTimer: null, books: {} };
 
