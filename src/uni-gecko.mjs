@@ -1,10 +1,11 @@
 // Fetches GeckoTerminal data for the Uniswap BMB pools the page uses and saves it to a file.
-// Visitors' browsers never call GeckoTerminal (30 requests/min per IP); only the Action asks, every 5 minutes.
+// Visitors' browsers never call GeckoTerminal (rate-limited per IP); only the Action asks, every 5 minutes.
 //
 //   node src/uni-gecko.mjs site/data/uni-gecko.json [previous file URL]
 //
-// 9 requests: 4 hourly candle series (WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%), 3 large-trade lists ($500+ per pool),
-// 1 pool info (24h volume), 1 MOVN token pool list (1h volume of every MOVN/USDT and WBMB/MOVN pool).
+// Requests: 2 token pool lists (WBMB, MOVN: 1h and 24h volume per pool), up to MAX_SERIES hourly candle series (the chart pools in turn),
+// 3 large-trade lists ($500+ per pool), 1 pool info (24h volume).
+// Chart pools are picked on every run from uni-pools.json next to the output file (see pickChart).
 // Each part keeps its own fetch time, and a failed part keeps the previous file's value. The Action starts from an empty folder,
 // so without a local file it fetches the previous file (the published copy).
 // Failures other than rate limiting (429), such as a changed response format, exit with code 1 so this doubles as a check.
@@ -12,21 +13,23 @@
 //
 // File format (same units as uni-history.json):
 //   { at,
-//     hoursAt, hours: { wm10: [[hour start unix seconds, close, volume (quote asset)], ...], wm29, mu05, mu30 },
+//     chart: [{ key, pair, fee, flip, at (candles fetched) }] picked pools (key: uni-history POOLS key or pool id),
+//     hoursAt, hours: { key: [[hour start unix seconds, close, volume (quote asset)], ...] },
 //     tradesAt, trades: [{ t, pool, buy, qty (base asset), usd, wallet, tx }, …],
 //     volumeAt, volume: { mu05, mu29, wm10 (24h volume, USD) },
 //     movnHourAt, movnHour: { pool id: 1h volume (USD) } for MOVN/USDT and WBMB/MOVN pools }
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { POOLS } from './uni-history.mjs';
+import { POOLS, chartPools, readPoolList } from './uni-history.mjs';
 
-const HOUR_POOLS = ['wm10', 'wm29', 'mu05', 'mu30'];
-// GeckoTerminal lists the WBMB/MOVN 2.9% pool as MOVN/WBMB, so its candles are asked for the quote token (WBMB) to keep MOVN per WBMB.
-const HOUR_TOKEN = { wm29: 'quote' };
+// Most chart pools per pair, to stay well under the rate limit.
+const CHART_MAX = { 'WBMB/USDT': 4, 'WBMB/ETH': 2, 'WBMB/MOVN': 3, 'MOVN/USDT': 2 };
 // Large-trade lists only for the page's MARKET_POOLS (GeckoTerminal's buy/sell would be reversed for wm29).
 const TRADE_POOLS = ['mu05', 'mu29', 'wm10'];
-const HOURS = 7 * 24 + 2;
+// Candle series per run, least recently fetched first; the on-chain history covers the newest hours in between.
+const MAX_SERIES = 5;
+const HOURS = 7 * 24 + 2, WEEK_SEC = 7 * 86400;
 export const TRADE_MIN_USD = 500;
 
 const GECKO = 'https://api.geckoterminal.com/api/v2/networks/bsc/';
@@ -34,10 +37,10 @@ const MOVN = '0x200b63aa750c901892d4dcf82439860f9c270274', USDT = '0x55d398326f9
 const WBMB = '0x9e4c611b834672c3643d9818249366bf65ae4c86';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// 1 second between requests (6 requests leave plenty of room under the per-minute limit). On 429, retry once after 20 seconds.
+// 6 seconds between requests: about 5 requests within 10 seconds were already rejected (measured 2026-12). On 429, retry once after 20 seconds.
 async function gecko(path) {
   for (let attempt = 0; attempt < 2; attempt++) {
-    await sleep(attempt ? 20000 : 1000);
+    await sleep(attempt ? 20000 : 6000);
     const res = await fetch(GECKO + path, { signal: AbortSignal.timeout(20000) });
     if (res.status === 429) continue;
     if (!res.ok) throw new Error(`GeckoTerminal ${res.status}`);
@@ -98,6 +101,39 @@ export function parseMovnHour(j) {
   return out;
 }
 
+// Token pool list responses -> { pool id: { h24 (USD), base (token address) } }
+export function parseLists(lists) {
+  const out = {};
+  for (const j of lists) for (const p of (j && j.data) || []) {
+    const a = p.attributes || {}, h24 = Number(a.volume_usd && a.volume_usd.h24);
+    const base = String((((p.relationships || {}).base_token || {}).data || {}).id || '').replace(/^bsc_/, '').toLowerCase();
+    if (a.address && Number.isFinite(h24)) out[String(a.address).toLowerCase()] = { h24, base };
+  }
+  return out;
+}
+
+// Pools to draw, best first per pair: those that traded in the last 24h, plus those already drawn with candles in the last 7 days
+// (dropping them would redraw past days). Ranked by the larger of 24h volume and the 7-day daily average of saved candles.
+// flip: GeckoTerminal lists the pair the other way round, so candles must be asked for its quote token.
+export function pickChart(pools, listed, state, nowSec) {
+  const saved = Object.fromEntries((state.chart || []).map((c) => [c.key, c])), byPair = {};
+  const entries = Object.entries(pools).map(([key, p]) => ({ key, id: p.id, pair: p.pair, fee: p.fee }));
+  // A drained pool leaves the pool list but its past trades still belong on the chart.
+  for (const c of state.chart || []) if (!pools[c.key]) entries.push({ key: c.key, id: POOLS[c.key] ? POOLS[c.key].id : c.key, pair: c.pair, fee: c.fee });
+  for (const e of entries) {
+    const l = listed[e.id], old = saved[e.key];
+    const week = ((state.hours || {})[e.key] || []).filter((h) => h[0] >= nowSec - WEEK_SEC);
+    if (!(l && l.h24 > 0) && !week.length) continue;
+    if (!l && !old) continue;
+    // ETH-quoted candle volumes are not in dollars, so those pools rank by 24h volume only.
+    const daily = e.pair === 'WBMB/ETH' ? 0 : week.reduce((s, h) => s + h[2], 0) / 7;
+    const base = { WBMB, MOVN }[e.pair.split('/')[0]];
+    (byPair[e.pair] ||= []).push({ key: e.key, id: e.id, pair: e.pair, fee: e.fee, flip: l ? l.base !== base : old.flip, score: Math.max(l ? l.h24 : 0, daily) });
+  }
+  return Object.entries(CHART_MAX).flatMap(([pair, max]) => (byPair[pair] || []).sort((a, b) => b.score - a.score).slice(0, max))
+    .map(({ score, ...c }) => c);
+}
+
 async function readPrevious(out, previousUrl) {
   try { return JSON.parse(await readFile(out, 'utf8')); } catch {}
   if (!previousUrl) return null;
@@ -117,17 +153,39 @@ async function part(name, fn, problems, limited) {
 }
 
 // trades: false skips the large-trade lists and drops them from the file (the public page does not use them).
-export async function collect(prev, get = gecko, { trades: withTrades = true } = {}) {
+export async function collect(prev, get = gecko, { trades: withTrades = true, pools = {} } = {}) {
   const state = prev && typeof prev === 'object' ? prev : {};
   const problems = [], limited = [], now = new Date().toISOString();
 
-  const hours = {};
-  for (const key of HOUR_POOLS) {
-    hours[key] = await part(`${key} 1시간 봉`, async () =>
-      parseHours(await get(`pools/${POOLS[key].id}/ohlcv/hour?aggregate=1&limit=${HOURS}&currency=token` +
-        (HOUR_TOKEN[key] ? `&token=${HOUR_TOKEN[key]}` : ''))), problems, limited);
+  const movnList = await part('MOVN 풀 목록', () => get(`tokens/${MOVN}/pools?page=1`), problems, limited);
+  const wbmbList = await part('WBMB 풀 목록', () => get(`tokens/${WBMB}/pools?page=1`), problems, limited);
+  if (movnList) {
+    const movnHour = await part('MOVN 풀 1시간 거래량', async () => parseMovnHour(movnList), problems, limited);
+    if (movnHour) { state.movnHour = movnHour; state.movnHourAt = now; }
   }
-  if (HOUR_POOLS.every((k) => hours[k])) { state.hours = hours; state.hoursAt = now; }
+
+  // The saved pick stays when a list is missing: without it, a pool that traded would look idle.
+  const chart = movnList && wbmbList ? pickChart(pools, parseLists([movnList, wbmbList]), state, Date.now() / 1000)
+    : (state.chart || []).map((c) => ({ ...c, id: POOLS[c.key] ? POOLS[c.key].id : c.key }));
+  const hours = {};
+  const lastAt = Object.fromEntries((state.chart || []).map((c) => [c.key, c.at || '']));
+  for (const c of chart) { c.at = lastAt[c.key] || ''; hours[c.key] = (state.hours || {})[c.key] || []; }
+  // sort is stable, so pools never fetched keep the pick order (WBMB/USDT first).
+  const due = [...chart].sort((a, b) => (a.at < b.at ? -1 : a.at > b.at ? 1 : 0)).slice(0, MAX_SERIES);
+  let hoursOk = due.length > 0;
+  for (const c of due) {
+    // After a rate limit rejection the remaining series would only wait and fail too.
+    const got = limited.length ? null : await part(`${c.pair} ${c.key.slice(0, 10)} 1시간 봉`, async () =>
+      parseHours(await get(`pools/${c.id}/ohlcv/hour?aggregate=1&limit=${HOURS}&currency=token${c.flip ? '&token=quote' : ''}`)), problems, limited);
+    if (!got) { hoursOk = false; continue; }
+    hours[c.key] = got;
+    c.at = now;
+  }
+  if (chart.length) {
+    state.chart = chart.map(({ id, ...c }) => c);
+    state.hours = hours;
+    if (hoursOk) state.hoursAt = now;
+  }
 
   const trades = [];
   let tradesOk = withTrades;
@@ -143,9 +201,6 @@ export async function collect(prev, get = gecko, { trades: withTrades = true } =
     parseVolumes(await get('pools/multi/' + Object.values(POOLS).map((p) => p.id).join(','))), problems, limited);
   if (volume) { state.volume = volume; state.volumeAt = now; }
 
-  const movnHour = await part('MOVN 풀 1시간 거래량', async () => parseMovnHour(await get(`tokens/${MOVN}/pools?page=1`)), problems, limited);
-  if (movnHour) { state.movnHour = movnHour; state.movnHourAt = now; }
-
   state.at = now;
   return { state, problems, limited };
 }
@@ -157,10 +212,10 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
     console.error('쓸 파일 경로를 적어 주십시오');
     process.exit(2);
   }
-  const { state, problems, limited } = await collect(await readPrevious(out, previousUrl), gecko, { trades: !noTrades });
+  const { state, problems, limited } = await collect(await readPrevious(out, previousUrl), gecko, { trades: !noTrades, pools: chartPools(await readPoolList(out)) });
   await mkdir(dirname(out), { recursive: true });
   await writeFile(out, JSON.stringify(state) + '\n');
-  console.log(`GeckoTerminal 값 · 봉 ${state.hoursAt || '없음'} · 큰 거래 ${state.trades ? state.trades.length : 0}건 ${state.tradesAt || '없음'} · 거래량 ${state.volumeAt || '없음'} · MOVN 1시간 거래량 ${state.movnHourAt || '없음'}`);
+  console.log(`GeckoTerminal 값 · 그래프 풀 ${(state.chart || []).length}개 · 봉 ${state.hoursAt || '없음'} · 큰 거래 ${state.trades ? state.trades.length : 0}건 ${state.tradesAt || '없음'} · 거래량 ${state.volumeAt || '없음'} · MOVN 1시간 거래량 ${state.movnHourAt || '없음'}`);
   if (limited.length) console.log('요청 제한(429)으로 받지 못해 이전 값을 둠(고장 아님): ' + limited.join(', '));
   if (problems.length) {
     console.error('GeckoTerminal 값을 받지 못함:\n- ' + problems.join('\n- ') + '\n고치는 절차는 Docs/GECKO_CHECK.md');

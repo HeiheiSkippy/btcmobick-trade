@@ -3,6 +3,8 @@
 //
 //   node src/uni-history.mjs site/data/uni-history.json [previous file URL]
 //
+// Pools: the fixed POOLS plus every chart pool in uni-pools.json next to the output file (see chartPools).
+//
 // Reads PoolManager Swap events in 2,000-block steps from the block after the last run up to now.
 // The public node (publicnode) only serves about the last 9,000 blocks (~70 min); older gaps are left empty.
 // The Action starts from an empty folder each time, so without a local file it fetches the previous file (the published copy) and continues it.
@@ -12,7 +14,7 @@
 //   Close uses the page's direction (WBMB/MOVN: MOVN per WBMB; MOVN/USDT: USDT per MOVN); volume is in the quote asset.
 //   trades: swaps of $500 or more { t, pool, buy, qty (base asset), usd, wallet (tx sender), tx }
 import { mkdir, writeFile, readFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const RPC = 'https://bsc-rpc.publicnode.com';
@@ -28,6 +30,31 @@ export const POOLS = {
   wm29: { id: '0x9dc4c79fe67ea06877382a38594dd206d99d57379e9fbc614096e501a6296426', dec0: 18, dec1: 8, baseIs0: false, quoteMovn: true },
   mu30: { id: '0x0d73479f9c86173e04c269a7a7d3c7fc0ce0a0f7a6b14c27a4e54504200d04f4', dec0: 18, dec1: 18, baseIs0: true },
 };
+const TOKENS = {
+  WBMB: ['0x9e4c611b834672c3643d9818249366bf65ae4c86', 8],
+  MOVN: ['0x200b63aa750c901892d4dcf82439860f9c270274', 18],
+  USDT: ['0x55d398326f99059ff775485246999027b3197955', 18],
+  ETH: ['0x2170ed0880ac9a755fd29b2688956bd959f933f8', 18],
+};
+export const CHART_PAIRS = ['WBMB/USDT', 'WBMB/MOVN', 'WBMB/ETH', 'MOVN/USDT'];
+// Hookless v4 pools of CHART_PAIRS in the pool list -> { key: pool }. Pools in POOLS keep their key; others use the pool id.
+export function chartPools(list) {
+  const out = {}, known = Object.fromEntries(Object.entries(POOLS).map(([k, p]) => [p.id, k]));
+  for (const p of (list && list.pools) || []) {
+    if (p.proto !== 'v4' || !/^0x0+$/.test(p.hooks || '')) continue;
+    const t0 = p.t0.toLowerCase(), t1 = p.t1.toLowerCase(), id = p.id.toLowerCase();
+    for (const pair of CHART_PAIRS) {
+      const [[base, baseDec], [quote, quoteDec]] = pair.split('/').map((s) => TOKENS[s]);
+      const baseIs0 = t0 === base && t1 === quote;
+      if (!baseIs0 && !(t0 === quote && t1 === base)) continue;
+      out[known[id] || id] = { id, pair, fee: p.fee, baseIs0, dec0: baseIs0 ? baseDec : quoteDec, dec1: baseIs0 ? quoteDec : baseDec };
+    }
+  }
+  return out;
+}
+export async function readPoolList(out) {
+  try { return JSON.parse(await readFile(join(dirname(out), 'uni-pools.json'), 'utf8')); } catch { return null; }
+}
 const CHUNK = 2000;
 const MAX_BACK = 9000;
 const KEEP_HOURS = 7 * 24 + 2;
@@ -101,9 +128,9 @@ async function readPrevious(out, previousUrl) {
 }
 
 // trades: false skips large trades (and their sender lookups) and keeps the list empty.
-async function collect(prev, { trades: withTrades = true } = {}) {
+async function collect(prev, { trades: withTrades = true, pools = POOLS } = {}) {
   const state = prev && prev.pools ? prev : emptyState();
-  for (const k of Object.keys(POOLS)) state.pools[k] = state.pools[k] || { hours: [] };
+  for (const k of Object.keys(pools)) state.pools[k] = state.pools[k] || { hours: [] };
   state.trades = state.trades || [];
   state.gaps = state.gaps || [];
   const head = parseInt(await rpc('eth_blockNumber', []), 16);
@@ -112,19 +139,19 @@ async function collect(prev, { trades: withTrades = true } = {}) {
     state.gaps.push([from, head - MAX_BACK - 1]);
     from = head - MAX_BACK;
   }
-  const idToKey = Object.fromEntries(Object.entries(POOLS).map(([k, p]) => [p.id, k]));
+  const idToKey = Object.fromEntries(Object.entries(pools).map(([k, p]) => [p.id, k]));
   const logs = [];
   for (let a = from; a <= head; a += CHUNK) {
     const b = Math.min(head, a + CHUNK - 1);
     try {
-      logs.push(...await rpc('eth_getLogs', [{ address: POOL_MANAGER, topics: [SWAP_TOPIC, Object.values(POOLS).map((p) => p.id)], fromBlock: hex(a), toBlock: hex(b) }]));
+      logs.push(...await rpc('eth_getLogs', [{ address: POOL_MANAGER, topics: [SWAP_TOPIC, Object.values(pools).map((p) => p.id)], fromBlock: hex(a), toBlock: hex(b) }]));
     } catch (err) {
       state.gaps.push([a, b]);
       console.error(`블록 ${a}~${b}를 읽지 못해 비워 둡니다:`, err.message);
     }
   }
   logs.sort((x, y) => parseInt(x.blockNumber, 16) - parseInt(y.blockNumber, 16) || parseInt(x.logIndex, 16) - parseInt(y.logIndex, 16));
-  const byPool = Object.fromEntries(Object.keys(POOLS).map((k) => [k, []]));
+  const byPool = Object.fromEntries(Object.keys(pools).map((k) => [k, []]));
   // MOVN/USDT price, used to value WBMB/MOVN trades in USD. Falls back to the previous candle's close.
   const lastMu = state.pools.mu05.hours.at(-1);
   let movnUsdt = lastMu ? lastMu[1] : null;
@@ -132,14 +159,16 @@ async function collect(prev, { trades: withTrades = true } = {}) {
   for (const log of logs) {
     const key = idToKey[log.topics[1]];
     if (!key) continue;
-    const s = { ...decodeSwap(log.data, POOLS[key]), t: parseInt(log.blockTimestamp, 16) };
+    const s = { ...decodeSwap(log.data, pools[key]), t: parseInt(log.blockTimestamp, 16) };
     if (!(s.price > 0) || !Number.isFinite(s.t)) continue;
     byPool[key].push(s);
     if (key === 'mu05') movnUsdt = s.price;
+    // Large trades cover only the fixed pools, which the page knows by key.
+    if (!POOLS[key]) continue;
     const usd = POOLS[key].quoteMovn ? (movnUsdt ? Math.abs(s.quote) * movnUsdt : null) : Math.abs(s.quote);
     if (withTrades && usd >= TRADE_MIN_USD) big.push({ t: s.t, pool: key, buy: s.buy, qty: Math.abs(s.base), usd, tx: log.transactionHash.toLowerCase() });
   }
-  for (const k of Object.keys(POOLS)) state.pools[k].hours = addToHours(state.pools[k].hours, byPool[k]);
+  for (const k of Object.keys(pools)) state.pools[k].hours = addToHours(state.pools[k].hours, byPool[k]);
   // Only large trades look up the tx sender (tx.from); the event's sender is the router, not the trader.
   for (const t of big) {
     try { t.wallet = String((await rpc('eth_getTransactionByHash', [t.tx])).from || '').toLowerCase(); } catch { t.wallet = ''; }
@@ -162,7 +191,7 @@ if (import.meta.url === pathToFileURL(process.argv[1]).href) {
   if (prev && noTrades) prev.trades = [];
   let result;
   try {
-    result = await collect(prev, { trades: !noTrades });
+    result = await collect(prev, { trades: !noTrades, pools: { ...POOLS, ...chartPools(await readPoolList(out)) } });
     console.log('유니스왑 체인 기록', result.read, '건 읽음 · 큰 거래', result.big, '건 · 블록', result.state.block);
   } catch (err) {
     console.error('유니스왑 체인 기록을 읽지 못했습니다:', err.message);

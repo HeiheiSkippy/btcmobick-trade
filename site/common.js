@@ -416,12 +416,12 @@ function load() {
 
 
 // ── Market price chart: last 7 days of BMB price in USDT, one line each for Uniswap and LBank ──
-// Uniswap = WBMB/MOVN hourly price × the latest MOVN/USDT hourly price at or before that hour (GeckoTerminal, else on-chain history).
-// Each hourly price is the volume-weighted average of the pools' closes (WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%), so a change
-// in which pool trades most does not show up as a jump (the 2.9% pool can sit up to about 3% away from the others).
+// Uniswap = hourly closes of the WBMB pools picked by the collector (uni-gecko.json chart), converted to USDT and averaged by volume,
+// so a change in which pool trades most does not show up as a jump (a high-fee pool can sit a few % away from the others).
+// WBMB/USDT needs no conversion; WBMB/MOVN uses the MOVN/USDT pools and WBMB/ETH uses Binance ETH/USDT, at or before that hour.
 // LBank = BMB/USDT hourly close. LBank REST blocks browser requests, so read data/lbank-kline.json saved by the collector.
 // Only past hourly candles are drawn; the current 1-unit prices are in the table above the chart (renderMarketNow).
-// Bars are hourly volume in USDT. Uniswap = volume of both WBMB/MOVN pools (in MOVN) × MOVN/USDT price at that hour;
+// Bars are hourly volume in USDT. Uniswap = volume of the same WBMB pools, converted the same way;
 // LBank = BMB traded × that hour's close. Points are [time ms, price, volume].
 var CHART_DAYS = 7;
 var CHART = { uni: null, lbank: null, btc: null, eth: null, at: 0, stale: false }, chartHover = false;
@@ -513,7 +513,10 @@ function uniVolumeDay7(key) {
   var sum = h.reduce(function (t, x) { return t + (x[2] > 0 ? x[2] : 0); }, 0);
   return sum * q / Math.min(7, (Date.now() - h[0][0]) / 86400000);
 }
-var CHART_WBMB_POOLS = ["wm10", "wm29"], CHART_MOVN_POOLS = ["mu05", "mu30"];
+// Used until the collector has written its own pick.
+var CHART_DEFAULT = [{ key: "wm10", pair: "WBMB/MOVN", fee: 1000 }, { key: "wm29", pair: "WBMB/MOVN", fee: 29000 },
+  { key: "mu05", pair: "MOVN/USDT", fee: 500 }, { key: "mu30", pair: "MOVN/USDT", fee: 3000 }];
+function chartList() { return UNI_GECKO && Array.isArray(UNI_GECKO.chart) && UNI_GECKO.chart.length ? UNI_GECKO.chart : CHART_DEFAULT; }
 // Several pools' hourly candles [time, close, volume] -> one series: per hour, closes averaged by volume (plain average if all
 // volumes are zero) and volumes summed. Volumes must be in the same asset.
 function weightedHours(lists) {
@@ -529,14 +532,21 @@ function weightedHours(lists) {
     return [t, r.v > 0 ? r.pv / r.v : r.p / r.n, r.v];
   });
 }
-function chartPairHours(hoursOf, keys) { return weightedHours(keys.map(hoursOf)); }
-// Uniswap WBMB price in USDT: WBMB/MOVN candle × the latest MOVN/USDT candle at or before it. Volume is converted the same way.
-function mergeUniHours(w, movn) {
-  return w.map(function (x) {
+// Candles priced in another asset -> USDT, using that asset's latest USDT candle at or before each one. Volume is converted the same way.
+function toUsdtHours(list, rate) {
+  return list.map(function (x) {
     var m = null;
-    for (var i = movn.length - 1; i >= 0; i--) if (movn[i][0] <= x[0]) { m = movn[i]; break; }
+    for (var i = rate.length - 1; i >= 0; i--) if (rate[i][0] <= x[0]) { m = rate[i]; break; }
     return m ? [x[0], x[1] * m[1], x[2] >= 0 ? x[2] * m[1] : null] : null;
   }).filter(Boolean);
+}
+// WBMB in USDT per hour over the picked pools. ethHours: Binance ETH/USDT candles; without them the ETH pools are left out.
+function chartUniHours(hoursOf, list, ethHours) {
+  function of(pair) { return list.filter(function (c) { return c.pair === pair; }).map(function (c) { return hoursOf(c.key); }); }
+  var movn = weightedHours(of("MOVN/USDT"));
+  return weightedHours(of("WBMB/USDT")
+    .concat(of("WBMB/MOVN").map(function (h) { return toUsdtHours(h, movn); }))
+    .concat(of("WBMB/ETH").map(function (h) { return toUsdtHours(h, ethHours || []); })));
 }
 function loadMarketChart() {
   Promise.all([
@@ -551,15 +561,15 @@ function loadMarketChart() {
   ]).then(function (r) {
     // Base series is the saved GeckoTerminal candles, else the last GeckoTerminal candles remembered in this browser.
     // From the base's last (possibly incomplete) candle onward, on-chain history replaces and extends it when available.
-    var w = chartPairHours(uniGeckoHours, CHART_WBMB_POOLS), m = chartPairHours(uniGeckoHours, CHART_MOVN_POOLS), base = null, uni;
-    if (w.length && m.length) {
-      base = mergeUniHours(w, m);
-      try { localStorage.setItem("chart-uni-v3", JSON.stringify(base)); } catch (e) {}
+    var btc = r[3] && r[3].length ? r[3] : CHART.btc;
+    var eth = r[4] && r[4].length ? r[4] : CHART.eth;
+    var pools = chartList(), base = chartUniHours(uniGeckoHours, pools, eth), uni;
+    if (base.length) {
+      try { localStorage.setItem("chart-uni-v4", JSON.stringify(base)); } catch (e) {}
     } else {
-      try { base = JSON.parse(localStorage.getItem("chart-uni-v3") || "null"); } catch (e) {}
+      try { base = JSON.parse(localStorage.getItem("chart-uni-v4") || "null"); } catch (e) {}
     }
-    var cw = chartPairHours(uniHistHours, CHART_WBMB_POOLS), cm = chartPairHours(uniHistHours, CHART_MOVN_POOLS);
-    var chain = cw.length && cm.length ? mergeUniHours(cw, cm) : [];
+    var chain = chartUniHours(uniHistHours, pools, eth);
     if (base && base.length) {
       var cutoff = base[base.length - 1][0], tail = chain.filter(function (p) { return p[0] >= cutoff; });
       uni = tail.length ? base.filter(function (p) { return p[0] < cutoff; }).concat(tail) : base;
@@ -568,14 +578,22 @@ function loadMarketChart() {
     }
     // If neither file has been refreshed for over an hour, warn that recent candles may be missing.
     var stale = !(UNI_GECKO && freshAt(UNI_GECKO.hoursAt, 60)) && !(UNI_HIST && freshAt(UNI_HIST.at, 60));
-    var btc = r[3] && r[3].length ? r[3] : CHART.btc;
-    var eth = r[4] && r[4].length ? r[4] : CHART.eth;
     if (!has(BTC_NOW) && btc && btc.length) BTC_NOW = btc[btc.length - 1][1];
     if (!has(ETH_NOW) && eth && eth.length) ETH_NOW = eth[eth.length - 1][1];
     CHART = { uni: uni, lbank: r[2], btc: btc, eth: eth, at: Date.now(), stale: stale };
     renderMarketChart();
     renderMarketNow();
   });
+}
+// Drawn WBMB pools for the note, e.g. " (현재 WBMB/USDT 0.15%·0.5%, WBMB/ETH 0.25%)".
+function chartPoolText() {
+  var by = {}, order = [];
+  chartList().forEach(function (c) {
+    if (c.pair === "MOVN/USDT") return;
+    if (!by[c.pair]) { by[c.pair] = []; order.push(c.pair); }
+    by[c.pair].push(feeLabel(c));
+  });
+  return order.length ? "(현재 " + order.map(function (k) { return k + " " + by[k].join("·"); }).join(", ") + ")" : "";
 }
 // Note under the price table and chart, full width: how the table and the chart are computed.
 function renderMarketNote() {
@@ -584,11 +602,11 @@ function renderMarketNote() {
       "(설정값, 기본 0.04%: 국내 최저 수수료 신청 기준, 미신청 0.25%)를, BMB는 LBank 최우선 호가에 거래 수수료(설정값, 기본 0.1%)를 반영한 값입니다. " +
       "MOVN·WBMB는 거래 비교 화면과 같은 유니스왑 실제 견적(USDT 기준, 여러 경로로 나눠 거래, 1개만큼의 가격 밀림 포함, 가스비 제외)입니다. " +
       "원화 환산은 빗썸 USDT 최근 체결가 기준입니다. 갱신 주기: 유니스왑 30초, 빗썸·LBank·BTC·ETH 10초.</li>" +
-      "<li>그래프의 유니스왑은 WBMB/MOVN 가격 × MOVN/USDT 가격입니다. 시간별 가격은 풀별 1시간 종가를 거래량으로 가중 평균한 값" +
-      "(WBMB/MOVN 0.1%·2.9%, MOVN/USDT 0.05%·0.3%)입니다.</li>" +
+      "<li>그래프의 유니스왑은 최근 7일 안에 거래된 주요 WBMB 풀의 1시간 종가를 USDT로 환산해 거래량으로 가중 평균한 값입니다. " +
+      "대상 풀은 거래량에 따라 자동으로 정해집니다" + chartPoolText() + ". MOVN은 유니스왑 MOVN/USDT, ETH는 바이낸스 ETH/USDT 가격으로 환산합니다.</li>" +
       "<li>LBank는 BMB/USDT 체결가, BTC·ETH는 바이낸스 BTC/USDT·ETH/USDT 체결가입니다. BTC·ETH 선은 첫 시각을 BMB 선 높이에 맞춘 것이며, 왼쪽 축 숫자는 위가 BTC, 아래가 ETH 가격입니다.</li>" +
       "<li>세로축은 로그 눈금이며, 양쪽 축의 눈금 간격은 같은 변동률입니다.</li>" +
-      "<li>거래대금(USDT 환산): 유니스왑은 WBMB/MOVN 두 풀의 MOVN 거래량 합 × MOVN 가격, LBank는 BMB 거래량 × 종가입니다. 막대는 두 곳을 쌓은 것입니다.</li></ul>");
+      "<li>거래대금(USDT 환산): 유니스왑은 위 WBMB 풀의 거래량 합, LBank는 BMB 거래량 × 종가입니다. 막대는 두 곳을 쌓은 것입니다.</li></ul>");
 }
 function renderMarketChart() {
   renderMarketNote();

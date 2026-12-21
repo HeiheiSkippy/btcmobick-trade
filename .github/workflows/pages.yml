@@ -41,6 +41,14 @@ jobs:
       - name: LBank hourly candles
         continue-on-error: true
         run: node src/lbank-kline.mjs site/data/lbank-kline.json "${{ steps.pages.outputs.base_url }}/data/lbank-kline.json"
+      # Pool and route list for Uniswap quotes. New v4 pools are read from the chain on every run; the GeckoTerminal part
+      # is rebuilt only when older than 6 hours. On failure the published file stays.
+      # Runs before the two steps below, which pick the chart pools from this list.
+      - name: Uniswap pool list
+        continue-on-error: true
+        run: |
+          curl -sfL "${{ steps.pages.outputs.base_url }}/data/uni-pools.json" -o site/data/uni-pools.json || rm -f site/data/uni-pools.json
+          node src/uni-pools.mjs site/data/uni-pools.json
       # Fallback candles built from on-chain swaps, used when GeckoTerminal data is missing.
       - name: Uniswap on-chain history
         continue-on-error: true
@@ -49,13 +57,6 @@ jobs:
       - name: Uniswap GeckoTerminal data
         continue-on-error: true
         run: node src/uni-gecko.mjs site/data/uni-gecko.json "${{ steps.pages.outputs.base_url }}/data/uni-gecko.json" --no-trades
-      # Pool and route list for Uniswap quotes. New v4 pools are read from the chain on every run; the GeckoTerminal part
-      # is rebuilt only when older than 6 hours. On failure the published file stays.
-      - name: Uniswap pool list
-        continue-on-error: true
-        run: |
-          curl -sfL "${{ steps.pages.outputs.base_url }}/data/uni-pools.json" -o site/data/uni-pools.json || rm -f site/data/uni-pools.json
-          node src/uni-pools.mjs site/data/uni-pools.json
       - name: LBank deposit/withdraw settings
         continue-on-error: true
         run: node src/lbank-fees.mjs site/data/lbank-fees.json "${{ steps.pages.outputs.base_url }}/data/lbank-fees.json"
