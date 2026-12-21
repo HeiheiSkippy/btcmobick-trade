@@ -49,7 +49,8 @@ jobs:
       - name: Uniswap GeckoTerminal data
         continue-on-error: true
         run: node src/uni-gecko.mjs site/data/uni-gecko.json "${{ steps.pages.outputs.base_url }}/data/uni-gecko.json" --no-trades
-      # Pool and route list for Uniswap quotes. Rebuilt only when older than 6 hours; on failure the published file stays.
+      # Pool and route list for Uniswap quotes. New v4 pools are read from the chain on every run; the GeckoTerminal part
+      # is rebuilt only when older than 6 hours. On failure the published file stays.
       - name: Uniswap pool list
         continue-on-error: true
         run: |

@@ -1,40 +1,34 @@
 // Builds the pool and route list used for Uniswap quotes on the page.
 //
-//   node src/uni-pools.mjs site/data/uni-pools.json           keeps the file if it is newer than FRESH_HOURS
-//   node src/uni-pools.mjs site/data/uni-pools.json --force   always rebuilds
+//   node src/uni-pools.mjs site/data/uni-pools.json           adds new on-chain pools; full rebuild only if older than FRESH_HOURS
+//   node src/uni-pools.mjs site/data/uni-pools.json --force   always does the full rebuild
 //
-// The pool list changes rarely, so it is rebuilt only occasionally, not on every refresh.
+// Every run reads new v4 positions on chain (src/uni-v4-discover.mjs) and adds any new usable WBMB or MOVN pool at once.
+// The steps below query GeckoTerminal, so they run only every FRESH_HOURS.
 // On-chain reads are batched through Multicall3 into a few requests.
 //
-// 1. Fetch Uniswap (v2, v3, v4) pools containing WBMB or MOVN from GeckoTerminal.
+// 1. Fetch Uniswap (v2, v3, v4) pools containing WBMB or MOVN from GeckoTerminal, and add the usable ones found on chain.
 // 2. Find on chain the pools linking their other tokens (e.g. ETH) and base tokens (WBNB, USDC) to USDT
 //    (factories for v3/v2, common fee/tick-spacing pool ids for v4). Reserves come from GeckoTerminal pool info.
 // 3. Verify every pool on chain: for v4, the PositionManager pool key must hash to the pool id (keccak);
 //    for v3/v2, the pool's token0/token1 (and fee for v3) must match. Unverified pools are dropped.
 // 4. Build WBMB -> USDT, WBMB -> MOVN and MOVN -> USDT routes (up to 3 pools) from pools with reserves >= MIN_RESERVE_USD.
 //    Pairs between intermediate tokens use only their top 2 pools by reserves (Uniswap's router also limits base-token pairs).
-// On failure, no file is written and the exit code is 1 (the previous file stays). Without the file, the page shows a pool-list error in Uniswap quotes.
+// On failure the exit code is 1 and the previous list stays (new on-chain pools may already have been added to it). Without the file, the page shows a pool-list error in Uniswap quotes.
 import { writeFileSync, readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { keccak256, toHex, fromHex, selector } from './keccak.mjs';
+import { selector } from './keccak.mjs';
+import { T, word, v4Id, multicall } from './bsc.mjs';
+import { discover, usable, poolName } from './uni-v4-discover.mjs';
 
+export { T, multicall };
 export const MIN_RESERVE_USD = 100;
 const TOP_PER_PAIR = 2;
 const MAX_HOPS = 3;
 const FRESH_HOURS = 6;
-const MULTICALL3 = '0xca11bde05977b3631167028862be2a173976ca11';
-const RPC = 'https://bsc-dataseed.binance.org';
+const SEED = new URL('./uni-v4-seed.json', import.meta.url);
 const GECKO = 'https://api.geckoterminal.com/api/v2/networks/bsc/';
 
-export const T = {
-  WBMB: '0x9e4c611b834672c3643d9818249366bf65ae4c86',
-  MOVN: '0x200b63aa750c901892d4dcf82439860f9c270274',
-  USDT: '0x55d398326f99059ff775485246999027b3197955',
-  WBNB: '0xbb4cdb9cbd36b01bd1cbaebf2de08d9173bc095c',
-  USDC: '0x8ac76a51cc950d9822d68b83fe1ad97b32cd580d',
-  // Some v4 pools use native BNB (address 0) instead of WBNB; the Uniswap app routes through them (e.g. USDT -> BNB -> ETH -> WBMB).
-  BNB: '0x0000000000000000000000000000000000000000',
-};
 const BASES = [T.USDT, T.WBNB, T.USDC, T.BNB];
 const V3_FACTORY = '0xdb1d10011ad0ff90774d0c6bb92e5c5c8b4461f7';
 const V2_FACTORY = '0x8909dc15e40173ff4699343b6eb8132c65e18ec6';
@@ -42,49 +36,9 @@ const V4_POSM = '0x7a4a5c919ae2541aed11041a1aeee68f1287f95b';
 const V3_FEES = [100, 500, 3000, 10000];
 const V4_KEYS = [[100, 1], [500, 10], [3000, 60], [10000, 200]];
 const DEX = { 'uniswap-v4-bsc': 'v4', 'uniswap-bsc': 'v3', 'uniswap-v2-bsc': 'v2' };
-const ZERO = '0x0000000000000000000000000000000000000000';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const word = (hex) => hex.toLowerCase().replace('0x', '').padStart(64, '0');
 const addrOf = (w) => '0x' + w.slice(-40);
-const int24 = (v) => (v < 0 ? BigInt(v) + (1n << 256n) : BigInt(v)).toString(16).padStart(64, '0');
-export const v4Id = (c0, c1, fee, ts, hooks = ZERO) =>
-  toHex(keccak256(fromHex(word(c0) + word(c1) + word(fee.toString(16)) + int24(ts) + word(hooks))));
-
-async function rpcCall(to, data) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      const j = await fetch(RPC, { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(20000),
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_call', params: [{ to, data }, 'latest'] }) }).then((r) => r.json());
-      if (j.error) throw new Error(j.error.message);
-      return j.result;
-    } catch (e) {
-      if (attempt >= 2) throw e;
-      await sleep(1000 * (attempt + 1));
-    }
-  }
-}
-// Batches calls through Multicall3 aggregate3, 100 per eth_call. Returns each call's result hex ('0x...') or null (reverted).
-export async function multicall(calls) {
-  const out = [];
-  for (let i = 0; i < calls.length; i += 100) {
-    const chunk = calls.slice(i, i + 100);
-    const elems = chunk.map(([to, data]) => {
-      const d = data.replace('0x', ''), len = d.length / 2;
-      return word(to) + word('1') + word('60') + word(len.toString(16)) + d.padEnd(Math.ceil(len / 32) * 64, '0');
-    });
-    let off = chunk.length * 32, heads = '';
-    for (const e of elems) { heads += word(off.toString(16)); off += e.length / 2; }
-    const hex = (await rpcCall(MULTICALL3, '0x82ad56cb' + word('20') + word(chunk.length.toString(16)) + heads + elems.join(''))).slice(2);
-    const w = (byte) => Number(BigInt('0x' + hex.slice(byte * 2, byte * 2 + 64)));
-    const arr = w(0), n = w(arr), base = arr + 32;
-    for (let k = 0; k < n; k++) {
-      const e = base + w(base + 32 * k), ok = w(e) === 1, bo = e + w(e + 32), len = w(bo);
-      out.push(ok && len > 0 ? '0x' + hex.slice((bo + 32) * 2, (bo + 32 + len) * 2) : null);
-    }
-  }
-  return out;
-}
 export async function gecko(path) {
   for (let attempt = 0; attempt < 3; attempt++) {
     await sleep(attempt ? 20000 : 2500);
@@ -186,16 +140,46 @@ function pathTokens(path, from) {
   return tokens;
 }
 
+export function allRoutes(pools) {
+  return {
+    'WBMB>USDT': buildRoutes(pools, T.WBMB, T.USDT),
+    'WBMB>MOVN': buildRoutes(pools, T.WBMB, T.MOVN),
+    'MOVN>USDT': buildRoutes(pools, T.MOVN, T.USDT),
+  };
+}
+
+// Adds pools missing from the list and rebuilds its routes. generatedAt stays, since it dates the last full rebuild.
+export function addPools(data, found) {
+  const have = new Set(data.pools.map((p) => p.id)), added = found.filter((p) => !have.has(p.id));
+  if (!added.length) return { data, added };
+  const pools = [...data.pools, ...added.map((p) => ({ id: p.id, proto: 'v4', t0: p.t0, t1: p.t1, fee: p.fee, ts: p.ts, hooks: p.hooks, name: poolName(p) }))];
+  return { data: { ...data, pools, routes: allRoutes(pools) }, added };
+}
+
+// The state in the list file, or the committed seed when the file is missing or predates it.
+export function chainState(old, seed) {
+  return old && old.chain && old.chain.scannedTo >= seed.scannedTo ? old.chain : seed;
+}
+
 async function main(outFile, force) {
-  if (outFile && !force) {
-    try {
-      const old = JSON.parse(readFileSync(outFile, 'utf8'));
-      const hours = (Date.now() - new Date(old.generatedAt).getTime()) / 3600000;
-      if (hours < FRESH_HOURS) {
-        console.error(`유니스왑 풀 목록: ${hours.toFixed(1)}시간 전 파일이라 그대로 둠(${FRESH_HOURS}시간마다 새로 만듦, --force면 바로)`);
-        return;
-      }
-    } catch (e) { /* missing or unreadable: rebuild */ }
+  let old = null;
+  if (outFile) try { old = JSON.parse(readFileSync(outFile, 'utf8')); } catch { /* missing or unreadable: rebuild */ }
+  let chain = chainState(old, JSON.parse(readFileSync(SEED, 'utf8'))), found = [], chainError = null;
+  try {
+    chain = await discover(chain);
+    found = await usable(chain.pools);
+  } catch (e) { chainError = e; }
+  if (old) {
+    const { data, added } = addPools({ ...old, chain }, found);
+    old = data;
+    if (!chainError) writeFileSync(outFile, JSON.stringify(old, null, 1) + '\n');
+    if (added.length) console.error('유니스왑 새 풀(체인에서 찾음): ' + added.map((p) => `${poolName(p)} ${p.id}`).join(', '));
+  }
+  const hours = old ? (Date.now() - new Date(old.generatedAt).getTime()) / 3600000 : Infinity;
+  if (!force && hours < FRESH_HOURS) {
+    if (chainError) throw new Error('체인에서 새 풀 찾기: ' + chainError.message);
+    console.error(`유니스왑 풀 목록: 새 포지션 ${chain.scannedTo - 1}번까지 확인, GeckoTerminal 갱신은 ${hours.toFixed(1)}시간 전(${FRESH_HOURS}시간마다, --force면 바로)`);
+    return;
   }
   // 1. WBMB and MOVN pools
   const direct = new Map();
@@ -203,6 +187,7 @@ async function main(outFile, force) {
     const j = await gecko(`tokens/${token}/pools?page=1`);
     for (const p of j.data || []) { const g = fromGecko(p); if (g && g.reserveUsd >= MIN_RESERVE_USD) direct.set(g.id, g); }
   }
+  for (const p of found) if (!direct.has(p.id)) direct.set(p.id, { proto: 'v4', id: p.id, a: p.t0, b: p.t1, name: poolName(p) });
   // 2. Pools linking other tokens to base tokens
   const mids = new Set();
   for (const p of direct.values()) for (const t of [p.a, p.b]) if (t !== T.WBMB && t !== T.MOVN && t !== T.USDT) mids.add(t);
@@ -224,24 +209,22 @@ async function main(outFile, force) {
   const pools = checked.filter(Boolean), dropped = cands.filter((p, i) => !checked[i]).map((p) => `${p.name || p.id} (${p.proto})`);
   if (!pools.length) throw new Error('확인된 풀이 없습니다');
   // 4. Routes
-  const routes = {
-    'WBMB>USDT': buildRoutes(pools, T.WBMB, T.USDT),
-    'WBMB>MOVN': buildRoutes(pools, T.WBMB, T.MOVN),
-    'MOVN>USDT': buildRoutes(pools, T.MOVN, T.USDT),
-  };
+  const routes = allRoutes(pools);
   for (const [k, list] of Object.entries(routes)) if (!list.length) throw new Error(`${k} 경로가 없습니다`);
   const data = {
     generatedAt: new Date().toISOString(),
     minReserveUsd: MIN_RESERVE_USD,
-    pools: pools.sort((p, q) => q.reserveUsd - p.reserveUsd).map((p) => ({
+    pools: pools.sort((p, q) => (q.reserveUsd || 0) - (p.reserveUsd || 0)).map((p) => ({
       id: p.id, proto: p.proto, t0: p.t0, t1: p.t1, fee: p.fee, ...(p.proto === 'v4' ? { ts: p.ts, hooks: p.hooks } : {}),
-      reserveUsd: Math.round(p.reserveUsd), name: p.name })),
+      ...(p.reserveUsd === undefined ? {} : { reserveUsd: Math.round(p.reserveUsd) }), name: p.name })),
     routes,
+    chain,
   };
   const text = JSON.stringify(data, null, 1) + '\n';
   if (outFile) writeFileSync(outFile, text); else process.stdout.write(text);
   console.error(`풀 ${pools.length}개(확인 안 돼 뺀 것 ${dropped.length}개${dropped.length ? ': ' + dropped.join(', ') : ''}) · 경로 ` +
     Object.entries(routes).map(([k, v]) => `${k} ${v.length}`).join(', '));
+  if (chainError) throw new Error('체인에서 새 풀 찾기: ' + chainError.message);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1]).href) {
