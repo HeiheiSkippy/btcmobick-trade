@@ -116,7 +116,7 @@
     <details class="route-basis">
       <summary>참고</summary>
       <ul>
-        <li>자동 조회 값: 빗썸·바이낸스·LBank 호가, 유니스왑 견적, 세 거래소의 USDT 출금비와 입출금 가능 여부, LBank BMB 출금비.</li>
+        <li>자동 조회 값: 빗썸·바이낸스·LBank 호가, 유니스왑 견적, 세 거래소의 USDT 출금비와 입출금 가능 여부, LBank BMB 출금비, 바이낸스 BTC·BNB 출금비.</li>
         <li>유니스왑 견적은 풀 경로 기준입니다(UniswapX와 가스비 제외). 유니스왑 앱 기본 설정은 UniswapX 견적을 포함하므로 조회 결과와 다소 차이가 있을 수 있습니다.</li>
         <li>근거(호가): <a href="https://api.bithumb.com/v1/orderbook?markets=KRW-USDT,KRW-BTC,KRW-ETH" target="_blank" rel="noopener">빗썸 USDT·BTC·ETH 원화</a> · <a href="https://data-api.binance.vision/api/v3/depth?symbol=BTCUSDT&amp;limit=100" target="_blank" rel="noopener">바이낸스 BTC/USDT</a>(ETH·BNB는 주소의 BTC만 바꿈) · <a href="https://api.lbkex.com/v2/depth.do?symbol=bmb_usdt&amp;size=100" target="_blank" rel="noopener">LBank BMB/USDT</a></li>
         <li>근거(USDT): <a href="https://api.bithumb.com/v2/fee/inout/USDT" target="_blank" rel="noopener">빗썸 출금비</a> · <a href="https://api.bithumb.com/public/assetsstatus/multichain/USDT" target="_blank" rel="noopener">빗썸 입출금 상태</a> · <a href="https://api.lbank.info/v2/assetConfigs.do?assetCode=usdt" target="_blank" rel="noopener">LBank 출금비·입출금 상태</a> · <a href="https://www.binance.com/bapi/capital/v2/public/capital/config/getOne?coin=USDT&amp;lang=en" target="_blank" rel="noopener">바이낸스 출금비</a></li>
@@ -140,7 +140,7 @@
       30초: 경로 조회 결과<br>
       10분: 시장가 그래프·LBank 출금비<br>
       조회할 때마다: 빗썸·바이낸스 호가·출금비·입출금 상태<br>
-      주기 수집: 미리 모아 둔 값(대부분 5분, 풀 목록 6시간 간격)
+      주기 수집: 미리 모아 둔 값(대부분 5분 간격. 유니스왑 새 풀도 5분마다 확인, 풀 목록 전체 갱신은 6시간 간격)
     </details>
     <details class="foot-sec">
       <summary>출처</summary>
@@ -182,6 +182,6 @@
 
 <script src="engine.js?v=d124c8a4"></script>
 <script src="common.js?v=b2ed7aaa"></script>
-<script src="trade.js?v=73206cc1"></script>
+<script src="trade.js?v=10eb4440"></script>
 </body>
 </html>

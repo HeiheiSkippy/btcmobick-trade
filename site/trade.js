@@ -64,8 +64,8 @@ var ROUTE_INPUTS = [
   { id: "route-fee-lbank-usdt-tron", group: "fees", label: "LBank USDT Tron 출금비", unit: "USDT", fallback: "LBank", hint: "LBank 출금비를 받지 못했거나 6시간 넘게 묵었을 때만 씁니다 · LBank → 출금 → USDT → TRC20에서 확인" },
   { id: "route-fee-lbank-usdt-ethereum", group: "fees", label: "LBank USDT Ethereum 출금비", unit: "USDT", fallback: "LBank", hint: "LBank 출금비를 받지 못했거나 6시간 넘게 묵었을 때만 씁니다 · LBank → 출금 → USDT → ERC20에서 확인" },
   { id: "route-fee-lbank-usdt-bsc", group: "fees", label: "LBank USDT BSC 출금비", unit: "USDT", fallback: "LBank", hint: "LBank 출금비를 받지 못했거나 6시간 넘게 묵었을 때만 씁니다 · LBank → 출금 → USDT → BEP20(BSC)에서 확인" },
-  { id: "route-mania-buy", group: "mania", label: "모빅매니아에서 살 때 가격", unit: "원/BMB", hint: "지금 바로 사려면 올라와 있는 판매 매물 중 가장 싼 가격에 사야 합니다" },
-  { id: "route-mania-sell", group: "mania", label: "모빅매니아에서 팔 때 가격", unit: "원/BMB", hint: "지금 바로 팔려면 올라와 있는 구매 주문 중 가장 비싼 가격에 팔아야 합니다" }
+  { id: "route-mania-buy", group: "mania", label: "모빅매니아 매수 가격", unit: "원/BMB", hint: "지금 바로 사려면 올라와 있는 판매 매물 중 가장 싼 가격에 사야 합니다" },
+  { id: "route-mania-sell", group: "mania", label: "모빅매니아 매도 가격", unit: "원/BMB", hint: "지금 바로 팔려면 올라와 있는 구매 주문 중 가장 비싼 가격에 팔아야 합니다" }
 ];
 var ROUTE_VALUES = {};
 // Mobickmania prices and withdraw fee inputs are not saved; a reload clears them.
@@ -569,8 +569,8 @@ function routeStep(edge, amount, scenario, marketData, info) {
     // Sell fee: 0.5% is taken from the BMB sold and the rest is sold at the sell price.
     info.fee = buy ? 0 : amount * FEE.maniaSell;
     info.feeNode = edge.from;
-    info.what = (buy ? "살 때 수수료 없음" : "팔 때 수수료 " + (FEE.maniaSell * 100).toFixed(1) + "%") + (buy ? " · 살 때 가격 " : " · 팔 때 가격 ") + fmt(price, 0) + "원/BMB";
-    info.basis = "내가 입력한 " + (buy ? "살 때 가격" : "팔 때 가격") + " · 수수료는 팔 때만 파는 BMB의 0.5% · 물량과 원화 이체 비용은 확인하지 않음";
+    info.what = (buy ? "매수 수수료 없음" : "매도 수수료 " + (FEE.maniaSell * 100).toFixed(1) + "%") + (buy ? " · 매수 가격 " : " · 매도 가격 ") + fmt(price, 0) + "원/BMB";
+    info.basis = "내가 입력한 " + (buy ? "매수 가격" : "매도 가격") + " · 수수료는 매도할 때만 매도 BMB의 0.5% · 물량과 원화 이체 비용은 확인하지 않음";
     return Promise.resolve(buy ? amount / price : amount * price * (1 - FEE.maniaSell));
   }
   throw new Error("계산할 수 없는 단계입니다");
@@ -872,8 +872,8 @@ async function runRouteSimulator(auto) {
   if (allEdges.some(function (e) { return e.kind === "mania"; }) &&
       routeValid("route-mania-buy", routeValue("route-mania-buy")) && routeValid("route-mania-sell", routeValue("route-mania-sell")) &&
       Number(routeValue("route-mania-sell")) > Number(routeValue("route-mania-buy")))
-    html = '<p class="route-notice">모빅매니아 팔 때 가격(' + fmt(Number(routeValue("route-mania-sell")), 0) +
-      '원)이 살 때 가격(' + fmt(Number(routeValue("route-mania-buy")), 0) + '원)보다 높습니다. ' +
+    html = '<p class="route-notice">모빅매니아 매도 가격(' + fmt(Number(routeValue("route-mania-sell")), 0) +
+      '원)이 매수 가격(' + fmt(Number(routeValue("route-mania-buy")), 0) + '원)보다 높습니다. ' +
       '두 값을 바꿔 넣지 않았는지 이용 거래소 아래 모빅매니아 칸에서 확인하세요.</p>' + html;
   var feeDown = [];
   if (marketData.binanceFeesFailed) feeDown.push("바이낸스");
